@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>AVEngine Explainer 3D Scene Host</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #070B16;
+    font-family: "Avenir Next", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #svgLayer { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #hud {
+    position: fixed; inset: 0; pointer-events: none;
+    display: flex; flex-direction: column; align-items: center;
+  }
+  #titleBlock {
+    margin-top: 190px;
+    max-width: 860px;
+    text-align: center;
+    opacity: 0;
+  }
+  .pill {
+    display: inline-block;
+    background: #FACC15;
+    color: #070B16;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    font-size: 24px;
+    padding: 8px 22px;
+    border-radius: 8px;
+    box-shadow: 0 0 28px rgba(250, 204, 21, 0.35);
+    margin-bottom: 18px;
+  }
+  .headline {
+    color: #FACC15;
+    font-weight: 900;
+    font-size: 76px;
+    line-height: 1.04;
+    letter-spacing: -0.02em;
+    text-shadow: 0 0 36px rgba(250, 204, 21, 0.28);
+  }
+  .subhead {
+    color: #FFFFFF;
+    font-weight: 600;
+    font-size: 32px;
+    letter-spacing: 0.12em;
+    margin-top: 12px;
+  }
+  #clockCompare {
+    display: none;
+    flex-direction: column;
+    gap: 16px;
+    margin-top: 44px;
+    width: 780px;
+    background: rgba(11, 18, 34, 0.84);
+    border: 1.5px solid rgba(255, 255, 255, 0.16);
+    border-radius: 18px;
+    padding: 28px 34px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  }
+  .clk-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 32px;
+    color: #E2E8F0;
+    font-weight: 600;
+  }
+  .clk-val { font-size: 42px; font-weight: 900; font-variant-numeric: tabular-nums; }
+  .clk-divider { height: 2px; background: rgba(255, 255, 255, 0.16); margin: 4px 0; }
+  .clk-net { font-size: 48px; font-weight: 900; text-align: center; letter-spacing: 0.04em; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<svg id="svgLayer" viewBox="0 0 1080 1920" preserveAspectRatio="none"></svg>
+<div id="hud">
+  <div id="titleBlock">
+    <div class="pill"></div>
+    <div class="headline"></div>
+    <div class="subhead"></div>
+  </div>
+  <div id="clockCompare">
+    <div class="clk-row"><span>WEAKER GRAVITY (ORBIT)</span><span id="clkGravity" class="clk-val">+45 µs/day</span></div>
+    <div class="clk-row"><span>ORBITAL SPEED</span><span id="clkSpeed" class="clk-val" style="color:#F472B6">−7 µs/day</span></div>
+    <div class="clk-divider"></div>
+    <div id="clkNet" class="clk-net">NET +38 µs/day</div>
+  </div>
+</div>
+
+<script src="primitives/canvas.js"></script>
+<script src="primitives/sphere.js"></script>
+<script src="primitives/grid.js"></script>
+<script src="primitives/callout.js"></script>
+<script src="primitives/title_card.js"></script>
+<script>
+(() => {
+  const canvas = document.getElementById("gl");
+  const svgLayer = document.getElementById("svgLayer");
+  const hud = document.getElementById("hud");
+  const gl = canvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: true, powerPreference: "high-performance" })
+          || canvas.getContext("webgl", { antialias: true, preserveDrawingBuffer: true, powerPreference: "high-performance" });
+
+  function mat4Perspective(fovy, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
+  }
+  function mat4Mul(a, b) {
+    const o = new Float32Array(16);
+    for (let i = 0; i < 4; i++)
+      for (let j = 0; j < 4; j++)
+        o[j * 4 + i] = a[i] * b[j * 4] + a[4 + i] * b[j * 4 + 1] + a[8 + i] * b[j * 4 + 2] + a[12 + i] * b[j * 4 + 3];
+    return o;
+  }
+  function mat4Translate(x, y, z) { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]); }
+  function mat4RotY(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]); }
+  function mat4RotX(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]); }
+
+  function compile(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  }
+  function link(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  }
+
+  // Rich procedural Earth & cutaway sphere shader (continents, ocean specular, Fresnel atmosphere glow)
+  const sphereProg = link(`
+    attribute vec3 aPos;
+    attribute vec3 aNorm;
+    uniform mat4 uMVP;
+    uniform mat4 uModel;
+    varying vec3 vNorm;
+    varying vec3 vLocal;
+    void main() {
+      vLocal = normalize(aPos);
+      vNorm = normalize(mat3(uModel) * aNorm);
+      gl_Position = uMVP * vec4(aPos, 1.0);
+    }
+  `, `
+    precision highp float;
+    varying vec3 vNorm;
+    varying vec3 vLocal;
+    uniform vec3 uColor;
+    uniform float uEmissive;
+    uniform int uIsEarth;
+
+    float landMask(vec3 p) {
+      float n = sin(p.x * 4.5 + 0.5) * cos(p.y * 3.8) + 0.55 * sin(p.z * 6.2 - p.x * 3.1) + 0.3 * cos(p.y * 9.0 + p.z * 5.0);
+      return smoothstep(0.28, 0.55, n);
+    }
+
+    void main() {
+      vec3 L = normalize(vec3(0.62, 0.55, 0.56));
+      vec3 V = vec3(0.0, 0.0, 1.0);
+      vec3 H = normalize(L + V);
+      float diff = max(dot(vNorm, L), 0.06);
+      float rim = pow(1.0 - max(dot(vNorm, V), 0.0), 2.8);
+      vec3 base = uColor;
+      float spec = 0.0;
+      if (uIsEarth == 1) {
+        float land = landMask(vLocal);
+        vec3 ocean = vec3(0.05, 0.24, 0.56);
+        vec3 continent = vec3(0.18, 0.48, 0.34);
+        float polar = smoothstep(0.78, 0.92, abs(vLocal.y));
+        base = mix(mix(ocean, continent, land), vec3(0.88, 0.93, 0.98), polar);
+        spec = (1.0 - land) * pow(max(dot(vNorm, H), 0.0), 28.0) * 0.45;
+      }
+      vec3 atmo = vec3(0.22, 0.74, 0.97) * rim * (uIsEarth == 1 ? 0.85 : 0.42);
+      vec3 col = base * (diff + uEmissive) + vec3(spec) + atmo;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `);
+
+  const lineProg = link(`
+    attribute vec3 aPos;
+    attribute vec3 aCol;
+    attribute float aSize;
+    uniform mat4 uMVP;
+    varying vec3 vCol;
+    void main() {
+      vCol = aCol;
+      gl_Position = uMVP * vec4(aPos, 1.0);
+      gl_PointSize = aSize;
+    }
+  `, `
+    precision highp float;
+    varying vec3 vCol;
+    uniform float uAlpha;
+    uniform int uIsPoint;
+    void main() {
+      float a = uAlpha;
+      if (uIsPoint == 1) {
+        float d = length(gl_PointCoord - vec2(0.5));
+        if (d > 0.5) discard;
+        a *= smoothstep(0.5, 0.04, d);
+      }
+      gl_FragColor = vec4(vCol, a);
+    }
+  `);
+
+  let CFG = {};
+  let BRAND = {};
+  let P_CANVAS = null, P_SPHERE = null, P_GRID = null;
+
+  window.setSceneConfig = function setSceneConfig(cfg, brand) {
+    CFG = cfg || {};
+    BRAND = brand || {};
+    const P = window.ExplainerPrimitives;
+    P_CANVAS = P.createCanvasPrimitive(gl, lineProg, CFG.canvas || { style: "starfield", seed: CFG.seed || 1337 });
+    P_SPHERE = CFG.sphere ? P.createSpherePrimitive(gl, sphereProg, lineProg, CFG.sphere) : null;
+    P_GRID = CFG.grid ? P.createGridPrimitive(gl, lineProg, CFG.grid) : null;
+    return true;
+  };
+
+  window.renderFrame = function renderFrame(frameIdx) {
+    const w = window.innerWidth, h = window.innerHeight;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+    }
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0.027, 0.043, 0.086, 1.0); // #070B16 from brand.json
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    const t = frameIdx / 30.0;
+    const proj = mat4Perspective(42 * Math.PI / 180, w / h, 0.1, 100.0);
+    const camZ = (CFG.cameraZ || -7.8) + Math.sin(t * 0.4) * 0.18;
+    const view = mat4Translate(0, 0, camZ);
+
+    if (P_CANVAS) {
+      P_CANVAS.draw(mat4Mul(proj, mat4Mul(view, mat4RotY(t * 0.03))), t);
+    }
+    if (P_GRID) {
+      P_GRID.draw(proj, view, mat4Mul, mat4Translate, mat4RotX, mat4RotY, t, CFG.grid.yOffset);
+    }
+    let anchors = {};
+    if (P_SPHERE) {
+      anchors = P_SPHERE.draw(proj, view, mat4Mul, mat4Translate, mat4RotX, mat4RotY, t, CFG.sphere.yOffset) || {};
+    }
+
+    window.ExplainerPrimitives.renderCallouts(svgLayer, CFG.callouts || [], t, BRAND, anchors);
+    window.ExplainerPrimitives.renderTitleCard(hud, CFG, t, BRAND);
+    gl.finish();
+    return true;
+  };
+})();
+</script>
+</body>
+</html>
