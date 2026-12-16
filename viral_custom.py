@@ -723,6 +723,14 @@ def main():
     enc = [*fin.final_video_args(), "-c:a", "aac", "-b:a", "192k",
            *(["-ar", "48000"] if a.audio == "mastered" else []), "-t", f"{total:.2f}", str(out)]
     ins = ["-i", str(bg)]
+    # Persist word-level timestamps so captions_export.py can export .srt on classic-caption renders too
+    try:
+        (sd / "word_timestamps.json").write_text(
+            json.dumps([{"word": w[0], "start": round(float(w[1]), 3), "end": round(float(w[2]), 3)} for w in words], indent=1, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
     a.captions = a.captions or ("highlight" if lang == "en" else "classic")
     if tier == "ass" or (tier == "latin" and a.captions == "highlight"):
         ass = sd / "captions.ass"

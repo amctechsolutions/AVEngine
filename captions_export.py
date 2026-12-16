@@ -75,8 +75,27 @@ def to_srt(cues):
 def export(folder):
     """Returns (exit_code, message)."""
     folder = Path(folder).expanduser().resolve()
+    if not folder.is_dir():
+        return 2, f"not a render folder: {folder}"
     ass = folder / "captions.ass"
-    if not folder.is_dir() or not ass.exists():
+    if not ass.exists():
+        # Classic-caption renders write word_timestamps.json (from viral_custom.py) instead of captions.ass
+        for cand in ("word_timestamps.json", "timestamps.json"):
+            ts_file = folder / cand
+            if ts_file.is_file():
+                try:
+                    import json as _json
+                    import captions_polish as _cp
+                    words = _cp.parse_words(_json.loads(ts_file.read_text(encoding="utf-8")))
+                    cards = _cp.build_cards(words)
+                    if cards:
+                        out = folder / "captions.srt"
+                        tmp = folder / "captions.srt.tmp"
+                        tmp.write_text(_cp.render_srt(cards), encoding="utf-8")
+                        tmp.replace(out)
+                        return 0, f"{len(cards)} polished cues (from {cand}) -> {out}"
+                except Exception as e:
+                    return 1, f"cannot polish {ts_file}: {e}"
         return 2, f"not a render folder with captions.ass: {folder}"
     try:
         cues = merge(events(ass.read_text(encoding="utf-8", errors="replace")))
