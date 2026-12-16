@@ -14,7 +14,9 @@
    "label": "SPACE HUMS",
    "query": "black hole",
    "text": "Space is silent. But one black hole is humming.",
-   "prompt": "a black hole with glowing accretion disk in deep space"
+   "prompt": "A lone astronaut standing on a rocky moon, tiny in the foreground; filling the sky above, a supermassive black hole with a thin brilliant photon ring and a gravitationally lensed golden accretion disk bending over and under it; Interstellar-style, photoreal, cinematic, vertical 9:16",
+   "hero": true,
+   "ai": true
   },
   {
    "label": "240M LIGHT YEARS",
@@ -32,14 +34,21 @@
    "label": "CHANDRA",
    "query": "telescope",
    "text": "NASA's Chandra X-ray telescope found ripples in that gas, stirred up by the black hole at the center.",
-   "prompt": "the Chandra X-ray space telescope orbiting Earth, solar panels, deep space, photorealistic",
-   "ai": true
+   "image": "~/faceless_content/stock_cache/nasa_chandra_perseus.jpg",
+   "credit": {
+    "provider": "nasa-chandra",
+    "id": "sonify5_perseus",
+    "title": "Perseus Galaxy Cluster X-ray Pressure Waves (Chandra Sonification Release, May 2022)",
+    "author": "X-ray: NASA/CXC/Univ. of Cambridge/C. Reynolds et al.; Sonification: NASA/CXC/SAO/K.Arcand, SYSTEM Sounds (M. Russo, A. Santaguida)",
+    "page": "https://chandra.si.edu/photo/2022/sonify5/",
+    "license": "NASA media (public domain; credit NASA/CXC)"
+   }
   },
   {
    "label": "57 OCTAVES",
    "query": "sound waves",
    "text": "Those ripples are a note about fifty-seven octaves below middle C. Far too deep for any human ear.",
-   "prompt": "glowing concentric ripples of pressure waves spreading through a dark cloud of hot gas in space",
+   "prompt": "Vast concentric shockwaves and luminous golden-violet acoustic ripples pulsing outward from a pitch-black supermassive black hole at the heart of a dense cosmic cloud of hot plasma gas; glowing filaments, deep space starfield, dramatic volumetric lighting, Interstellar-style, photoreal, cinematic, vertical 9:16",
    "ai": true
   },
   {

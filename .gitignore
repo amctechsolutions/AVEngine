@@ -1,6 +1,7 @@
 .ai_video_keys.json
 drafts/
 local_only/
+thumbnails/
 faceless_content/
 *.mp4
 *.mp3

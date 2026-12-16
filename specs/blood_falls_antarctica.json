@@ -17,24 +17,37 @@
    "label": "BLOOD FALLS",
    "query": "antarctica glacier",
    "text": "In Antarctica, a glacier is bleeding.",
-   "prompt": "a blood red stream flowing down a glacier in Antarctica"
+   "prompt": "A lone Antarctic expedition scientist in a dark parka standing tiny on a vast snowy ice sheet in the lower foreground; towering ahead, a colossal sheer wall of ancient blue-white glacier with a dramatic crimson blood-red waterfall pouring out of a dark crevice onto the white ice; brooding polar sky, Interstellar and National Geographic scale, photoreal, cinematic, vertical 9:16",
+   "ai": true,
+   "hero": true
   },
   {
    "label": "RED STREAM",
    "query": "glacier ice",
    "text": "A blood-red stream pours from Taylor Glacier onto the ice below.",
-   "prompt": "red stained ice below a glacier wall"
+   "source": 0,
+   "image": "~/faceless_content/stock_cache/nsf_blood_falls_9x16.jpg",
+   "credit": {
+    "provider": "nsf-wikimedia",
+    "id": "Blood_Falls_by_Peter_Rejcek",
+    "title": "Blood Falls on Taylor Glacier, Antarctica",
+    "author": "National Science Foundation / Peter Rejcek",
+    "page": "https://commons.wikimedia.org/wiki/File:Blood_Falls_by_Peter_Rejcek.jpg",
+    "license": "Public domain (U.S. National Science Foundation)"
+   }
   },
   {
    "label": "1911",
    "query": "iceberg",
    "text": "In 1911, the explorer who found it blamed red algae.",
+   "source": 2,
    "prompt": "an early 1900s polar expedition on the ice"
   },
   {
    "label": "IRON RUSTS",
    "query": "red water",
    "text": "It was not algae. It is salty water, rich in iron. When the iron hits the air, it rusts.",
+   "source": 0,
    "prompt": "rusty red water over white ice",
    "ai": true
   },
@@ -42,18 +55,21 @@
    "label": "TRAPPED BRINE",
    "query": "frozen lake",
    "text": "That water comes from a brine trapped under the glacier. Scientists think it is ocean water, sealed away when the sea retreated.",
+   "source": 0,
    "prompt": "a frozen lake in Antarctica surrounded by ice cliffs"
   },
   {
    "label": "LIFE WITHOUT SUN",
    "query": "bacteria",
    "text": "Down there, there is no sunlight. Yet microbes live on, using the chemistry of iron and sulfur.",
+   "source": 0,
    "prompt": "microscopic bacteria glowing under a microscope"
   },
   {
    "label": "CLUES",
    "query": "antarctica",
    "text": "Scientists study it for clues about life in extreme places.",
+   "source": 1,
    "prompt": "a lone researcher on the Antarctic ice"
   },
   {
