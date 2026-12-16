@@ -121,3 +121,33 @@ def test_local_call_sends_line_only_system_and_no_thinking(monkeypatch):
         sent.clear()
         sg.LLM(backend)("hi", 0.5)
         assert sent["think"] is False and sent["system"] == sg.SYSTEM
+
+
+def test_free_prefers_groq_then_gemini_then_local(monkeypatch, posted):
+    keys(monkeypatch, groq="k-groq", gemini="k-gem", groq_model="q-primary", gemini_model="g-secondary")
+    monkeypatch.setattr(sg, "GAP", {"gemini": 0.0, "groq": 0.0, "claude": 0.0})
+    m = sg.LLM("free")
+    assert m.label() == "groq:q-primary"
+
+    calls = []
+    def fail_groq(prompt, temp):
+        calls.append("groq")
+        raise sg.CloudError("HTTP 429")
+    def ok_gemini(prompt, temp):
+        calls.append("gemini")
+        return "Secondary Gemini line."
+
+    monkeypatch.setattr(m, "groq", fail_groq)
+    monkeypatch.setattr(m, "gemini", ok_gemini)
+    out = m("hi", 0.3)
+    assert out == "Secondary Gemini line."
+    assert calls == ["groq", "gemini"]
+    assert m.label() == "gemini:g-secondary"
+
+    # If secondary Gemini also fails, fall back to normal local (never uncensored)
+    def fail_gemini(prompt, temp):
+        raise sg.CloudError("HTTP 503")
+    monkeypatch.setattr(m, "gemini", fail_gemini)
+    m("hi again", 0.3)
+    assert m.label() == "local:scriptwriter"
+    assert posted == ["scriptwriter"]

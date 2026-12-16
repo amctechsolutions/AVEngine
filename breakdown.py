@@ -95,6 +95,109 @@ def needs_finer_cuts(shots, long_shot=LONG_SHOT):
     return any(s["end"] - s["start"] > long_shot for s in shots)
 
 
+def cuts_low_confidence(shots, duration):
+    """True when detected shots <= 1 per 10 s on a video longer than 20 s (e.g. soft fades missed)."""
+    if not duration or float(duration) <= 20.0:
+        return False
+    return len(shots) <= float(duration) / 10.0
+
+
+def silence_gaps(segs, duration, min_gap=2.5):
+    """Return list of (start, end) dead-air spans >= min_gap seconds from transcript segments."""
+    if not segs or not duration:
+        return []
+    ordered = sorted((max(0.0, float(s["start"])), min(float(duration), float(s["end"]))) for s in segs)
+    gaps = []
+    prev = 0.0
+    for a, b in ordered:
+        if a - prev >= min_gap:
+            gaps.append((round(prev, 1), round(a, 1)))
+        prev = max(prev, b)
+    if float(duration) - prev >= min_gap:
+        gaps.append((round(prev, 1), round(float(duration), 1)))
+    return gaps
+
+
+def review_breakdown(bd):
+    """BREAKDOWN-POLISH-16: rules-only craft review ($0, local). Reports craft checks + timestamped verdicts.
+    Never claims voice/music content when transcript was skipped."""
+    steps = bd.get("steps") or {}
+    has_tr = steps.get("transcript", "done") == "done" and bool(bd.get("transcript"))
+    dur = float(bd.get("duration") or 0.0)
+    shots = bd.get("shots") or []
+    segs = bd.get("transcript") or []
+    audio = bd.get("audio") or {}
+    low_conf = bool(bd.get("cuts_low_confidence"))
+    checks = []
+    verdicts = []
+
+    def add(cid, area, status, detail, timestamps=None):
+        checks.append({"id": cid, "area": area, "status": status, "detail": detail, "timestamps": timestamps or []})
+
+    # 1. Hook
+    if has_tr:
+        t_first = float(segs[0]["start"])
+        st = "pass" if t_first <= 2.5 else ("warn" if t_first <= 4.0 else "fail")
+        add("hook_speech", "hook", st, f"first spoken word at {t_first:.1f}s", [f"{t_first:.1f}s"])
+        if st != "pass":
+            verdicts.append(f"slow speech start (first word at {t_first:.1f}s)")
+    else:
+        add("hook_speech", "hook", "warn", f"skipped ({steps.get('transcript', 'no transcript')})")
+
+    if shots:
+        first_cut = float(shots[0]["end"])
+        if low_conf:
+            add("hook_cut", "hook", "warn", f"cuts_low_confidence ({len(shots)} shots in {dur:.0f}s); first detected cut at {first_cut:.1f}s", [f"{first_cut:.1f}s"])
+        else:
+            st = "pass" if first_cut <= 3.0 else ("warn" if first_cut <= 5.0 else "fail")
+            add("hook_cut", "hook", st, f"first visual cut at {first_cut:.1f}s", [f"{first_cut:.1f}s"])
+
+    # 2. Pacing
+    if shots:
+        longest = max(shots, key=lambda s: float(s["end"]) - float(s["start"]))
+        long_dur = round(float(longest["end"]) - float(longest["start"]), 1)
+        span = f"{longest['start']:.1f}-{longest['end']:.1f}s"
+        st = "warn" if (low_conf or long_dur > 8.0) else "pass"
+        add("pacing_shots", "pacing", st, f"{len(shots)} {steps.get('shots', 'detected')} shots; longest {long_dur}s ({span})", [span])
+        if not low_conf and long_dur > 8.0:
+            verdicts.append(f"long static shot {span} ({long_dur}s)")
+    if has_tr and audio.get("wpm") is not None:
+        wpm = float(audio["wpm"])
+        st = "pass" if 110 <= wpm <= 210 else "warn"
+        add("pacing_wpm", "pacing", st, f"{wpm:.0f} words/min")
+
+    # 3. Captions / on-screen text
+    cap = bd.get("captions") or {}
+    if steps.get("ocr", "done") == "done":
+        n_txt = int(cap.get("onscreen_text_frames") or 0)
+        add("captions_text", "captions", "pass" if n_txt > 0 else "warn", f"{n_txt} frame(s) with on-screen text")
+    else:
+        ocr_step = str(steps.get("ocr") or "skipped")
+        add("captions_text", "captions", "warn", ocr_step if ocr_step.startswith("skipped") else f"skipped ({ocr_step})")
+
+    # 4. Sound (LUFS always numeric; dead-air & voice claims ONLY when transcript ran)
+    lufs = audio.get("integrated_lufs")
+    if lufs is not None:
+        st = "pass" if abs(float(lufs) - (-14.0)) <= 1.5 else "warn"
+        add("sound_lufs", "sound", st, f"{lufs} LUFS (target -14 ±1.5)")
+    else:
+        add("sound_lufs", "sound", "warn", "loudness not measured")
+
+    if has_tr:
+        gaps = silence_gaps(segs, dur)
+        if gaps:
+            spans = [f"{a:.1f}-{b:.1f}s" for a, b in gaps]
+            add("sound_no_speech", "sound", "warn", f"{len(gaps)} no-speech gap(s): {', '.join(spans)}", spans)
+            for a, b in gaps:
+                verdicts.append(f"no speech {a:.1f}-{b:.1f}s")
+        else:
+            add("sound_no_speech", "sound", "pass", "no long no-speech gaps (>=2.5s)")
+    else:
+        add("sound_no_speech", "sound", "warn", "skipped (no transcript; no voice/music claims made)")
+
+    return {"checks": checks, "verdicts": verdicts}
+
+
 def pick_frames(n_shots, max_frames):
     """Indexes (0-based) of the shots to describe: all if few, else evenly spread, always incl. first and last."""
     if n_shots <= max_frames:
@@ -266,16 +369,27 @@ def label_beats(segs):
 
 # ------------------------------------------------------------------ analyze
 
-def analyze(src, cookies=None, max_frames=12, local_only=True, threshold=SCENE_THRESHOLD, whisper="small"):
+def analyze(src, cookies=None, max_frames=12, local_only=True, threshold=SCENE_THRESHOLD, whisper="small",
+            skip_transcript=False, skip_ocr=False):
     import get_script as gs
     t0 = time.time()
     work = Path(tempfile.mkdtemp(prefix="breakdown_"))
     try:
-        print("1/5 transcript…", flush=True)
-        meta, segs, audio = gs.fetch(src, work, cookies)
-        if segs is None:
-            segs, lang, _ = gs.transcribe(audio, whisper)
-            meta["engine"], meta["language"] = f"whisper:{whisper}", lang
+        steps = {"transcript": "done", "shots": "detected", "ocr": "done", "loudness": "done"}
+        if skip_transcript:
+            print("1/5 transcript… skipped (--skip-transcript)", flush=True)
+            yt = gs.ytdlp_exe()
+            r = subprocess.run([yt, "--no-playlist", "--no-warnings", "--dump-json", "--skip-download", "--", src],
+                               capture_output=True, text=True, timeout=60)
+            meta = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {"title": Path(src).stem, "source_file": src}
+            segs = []
+            steps["transcript"] = "skipped (--skip-transcript)"
+        else:
+            print("1/5 transcript…", flush=True)
+            meta, segs, audio = gs.fetch(src, work, cookies)
+            if segs is None:
+                segs, lang, _ = gs.transcribe(audio, whisper)
+                meta["engine"], meta["language"] = f"whisper:{whisper}", lang
         is_file = "source_file" in meta
         video = Path(meta["source_file"]) if is_file else download_video(src, work, cookies)
         duration = probe_duration(video) or meta.get("duration") or (segs[-1]["end"] if segs else 0.0)
@@ -289,10 +403,12 @@ def analyze(src, cookies=None, max_frames=12, local_only=True, threshold=SCENE_T
         print("2/5 cuts…", flush=True)
         shots = shots_from_cuts(detect_cuts(video, threshold), float(duration))
         cut_note = f"scene threshold {threshold}"
-        if needs_finer_cuts(shots):              # soft cross-fades / slow zooms hide cuts: one finer pass
+        low_conf = cuts_low_confidence(shots, float(duration))
+        if needs_finer_cuts(shots) or low_conf:   # soft cross-fades / slow zooms hide cuts: one finer pass
             finer = shots_from_cuts(detect_cuts(video, threshold / 2), float(duration))
             if len(finer) > len(shots):
-                shots, cut_note = finer, f"scene threshold {threshold / 2} (retried: a shot was over {LONG_SHOT}s)"
+                shots, cut_note = finer, f"scene threshold {threshold / 2} (retried: low-confidence or shot > {LONG_SHOT}s)"
+            low_conf = cuts_low_confidence(shots, float(duration))
         for s in shots:
             dest = kdir / f"shot_{s['n']:02d}.jpg"
             s["keyframe"] = f"keyframes/{dest.name}" if keyframe(video, (s["start"] + s["end"]) / 2, dest) else None
@@ -300,25 +416,36 @@ def analyze(src, cookies=None, max_frames=12, local_only=True, threshold=SCENE_T
             s["words"] = words_in(segs, s["start"], s["end"])
 
         chosen = [i for i in pick_frames(len(shots), max_frames) if shots[i]["keyframe"]]
-        print(f"3/5 describing {len(chosen)} of {len(shots)} shots with {VISION_MODEL} (local, ~1-2 min each)…", flush=True)
-        for k, i in enumerate(chosen):
-            s = shots[i]
-            s.update(describe_frame(out / s["keyframe"], last=(k == len(chosen) - 1)))
-            print(f"   shot {s['n']}/{len(shots)}: {s.get('shows') or s.get('error', '')}"[:160], flush=True)
-        for i, s in enumerate(shots):
-            if i not in chosen:
+        if skip_ocr:
+            steps["ocr"] = "skipped (--skip-ocr)"
+            for s in shots:
                 s["shows"] = None
-                s["note"] = f"not described (only {max_frames} frames are described per run)" if s["keyframe"] else "no keyframe"
+                s["note"] = "ocr/vision skipped (--skip-ocr)"
+        else:
+            print(f"3/5 describing {len(chosen)} of {len(shots)} shots with {VISION_MODEL} (local, ~1-2 min each)…", flush=True)
+            for k, i in enumerate(chosen):
+                s = shots[i]
+                s.update(describe_frame(out / s["keyframe"], last=(k == len(chosen) - 1)))
+                print(f"   shot {s['n']}/{len(shots)}: {s.get('shows') or s.get('error', '')}"[:160], flush=True)
+            for i, s in enumerate(shots):
+                if i not in chosen:
+                    s["shows"] = None
+                    s["note"] = f"not described (only {max_frames} frames are described per run)" if s["keyframe"] else "no keyframe"
 
         print("4/5 audio…", flush=True)
         st = gs.stats(segs, duration)
-        audio_rec = {**loudness(video), "words": st["words"], "wpm": st["words_per_min"], "speech_coverage": speech_coverage(segs, duration)}
-        cov = audio_rec["speech_coverage"]
-        audio_rec["voice"] = ("mostly speech" if cov and cov >= 0.6 else "some speech" if cov and cov >= 0.2 else "little or no speech")
-        audio_rec["note"] = "music vs voice is a rough guess from speech coverage; listen to confirm"
+        if skip_transcript:
+            # B1: loudness alone yields numbers only; never claim voice/music when transcript was skipped
+            audio_rec = {**loudness(video), "words": None, "wpm": None, "speech_coverage": None, "voice": None,
+                         "note": "transcript skipped; loudness numbers only (no voice/music claims)"}
+        else:
+            audio_rec = {**loudness(video), "words": st["words"], "wpm": st["words_per_min"], "speech_coverage": speech_coverage(segs, duration)}
+            cov = audio_rec["speech_coverage"]
+            audio_rec["voice"] = ("mostly speech" if cov and cov >= 0.6 else "some speech" if cov and cov >= 0.2 else "little or no speech")
+            audio_rec["note"] = "music vs voice is a rough guess from speech coverage; listen to confirm"
 
         print("5/5 structure…", flush=True)
-        beats, how = label_beats(segs)
+        beats, how = label_beats(segs) if not skip_transcript else ([], "skipped (no transcript)")
         for s, b in zip(segs, beats):
             s["beat"] = b
         structure = []
@@ -331,15 +458,26 @@ def analyze(src, cookies=None, max_frames=12, local_only=True, threshold=SCENE_T
         texts = [s.get("onscreen_text") for s in shots if s.get("onscreen_text")]
         styles = [s.get("caption_style") for s in shots if s.get("caption_style")]
         avg = round(duration / len(shots), 2) if shots else None
+        voice_summary = audio_rec["voice"] or "transcript skipped"
         bd = {
             "schema": "breakdown/1", "slug": slug, "created": int(time.time()), "elapsed_s": round(time.time() - t0),
             "source": {k: meta.get(k) for k in ("title", "uploader", "url", "source_file", "id", "extractor_key")},
             "duration": duration,
-            "engines": {"transcript": meta.get("engine"), "shots": f"local:{VISION_MODEL}", "structure": how, "cuts": cut_note,
-                        "uploaded_anywhere": False, "local_only": bool(local_only)},
-            "summary": (f"{duration:.0f}s, {len(shots)} shots (avg {avg}s), {st['words']} words at {st['words_per_min']} wpm, "
-                        f"{audio_rec['voice']}, " + (" → ".join(x["beat"] for x in structure) or "no speech")),
-            "hook": {"seconds": gs.HOOK_SECONDS, "text": st["hook"],
+            "steps": steps,
+            "cuts_low_confidence": low_conf,
+            "engines": {
+                "transcript": meta.get("engine") if not skip_transcript else "skipped",
+                "shots": "ffmpeg:scene" if skip_ocr else f"local:{VISION_MODEL}",
+                "ocr": "skipped (--skip-ocr)" if skip_ocr else f"local:{VISION_MODEL}",
+                "structure": how,
+                "cuts": cut_note,
+                "uploaded_anywhere": False,
+                "local_only": bool(local_only),
+            },
+            "summary": (f"{duration:.0f}s, {len(shots)} {steps['shots']} shots (avg {avg}s)" + (" [low-confidence cuts]" if low_conf else "") +
+                        f", {st['words'] if not skip_transcript else 'n/a'} words, {voice_summary}, " +
+                        (" → ".join(x["beat"] for x in structure) or ("transcript skipped" if skip_transcript else "no speech"))),
+            "hook": {"seconds": gs.HOOK_SECONDS, "text": st["hook"] if not skip_transcript else "",
                      "shots": [s["n"] for s in shots if s["start"] < gs.HOOK_SECONDS]},
             "structure": structure,
             "shots": shots,
@@ -348,6 +486,7 @@ def analyze(src, cookies=None, max_frames=12, local_only=True, threshold=SCENE_T
             "transcript": segs,
             "note": "For study only: reuse structure and pacing, never wording, footage or music.",
         }
+        bd["review"] = review_breakdown(bd)
         (out / "breakdown.json").write_text(json.dumps(bd, indent=1, ensure_ascii=False))
         print(f"✅ {out / 'breakdown.json'}\n   {bd['summary']}", flush=True)
         return out / "breakdown.json"
@@ -440,6 +579,8 @@ def main(argv=None):
     ap.add_argument("--max-frames", type=int, default=12, help="how many shots the local vision model describes (default 12)")
     ap.add_argument("--threshold", type=float, default=SCENE_THRESHOLD, help="scene-cut sensitivity 0-1 (default 0.15; lower = more cuts)")
     ap.add_argument("--whisper", default="small", help="faster-whisper model when there are no captions")
+    ap.add_argument("--skip-transcript", action="store_true", help="skip transcript/Whisper (explicitly recorded in steps; no voice/music claims)")
+    ap.add_argument("--skip-ocr", action="store_true", help="skip local vision frame descriptions (explicitly recorded in steps)")
     ap.add_argument("--local-only", action="store_true", help="never upload anything (always true today: no cloud route is built)")
     ap.add_argument("--make-my-version", metavar="BREAKDOWN", help="slug or path of a breakdown.json to follow")
     ap.add_argument("--topic", help="your topic (Short) or product name (ad) for --make-my-version")
@@ -458,7 +599,8 @@ def main(argv=None):
         ap.error("give a link or a file (or --make-my-version)")
     if not 1 <= a.max_frames <= 40:
         ap.error("--max-frames must be 1-40")
-    return analyze(a.src, cookies=a.cookies, max_frames=a.max_frames, local_only=True, threshold=a.threshold, whisper=a.whisper)
+    return analyze(a.src, cookies=a.cookies, max_frames=a.max_frames, local_only=True, threshold=a.threshold, whisper=a.whisper,
+                   skip_transcript=a.skip_transcript, skip_ocr=a.skip_ocr)
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ Whatever the model, the draft stays local_only + needs_fact_check: the owner ver
 
   python3 script_gen.py "Termite mounds" --facts facts.txt        # facts.txt: one verified fact per line (recommended)
   python3 script_gen.py "Termite mounds"                          # model brainstorms facts itself (UNRELIABLE, flagged)
-  --llm free    (default) gemini if its key exists, else groq, else local   (also what auto_pipeline.py uses)
+  --llm free    (default) groq if its key exists, else gemini, else local   (also what auto_pipeline.py uses)
   --llm local   Ollama on this Mac, model "scriptwriter" (normal Gemma 4); free, offline, slow on this machine
   --llm uncensored  Ollama, model "scriptwriter-uncensored" (abliterated Gemma 4). ONLY when chosen explicitly:
                 it is never a fallback, and drafted_by starts with "uncensored:" so the draft shows it (MODEL-SPLIT-09)
@@ -49,10 +49,10 @@ def load_keys():
 
 
 def http(method, url, key_header, **kw):
-    """Cloud call with patient retries on free-tier limits (429/5xx). Never logs headers."""
-    for attempt in range(4):
+    """Cloud call with bounded retries on free-tier limits (429/5xx). Never logs headers."""
+    for attempt in range(2):
         try:
-            r = requests.request(method, url, headers=key_header, timeout=120, **kw)
+            r = requests.request(method, url, headers=key_header, timeout=30, **kw)
         except requests.RequestException as e:
             err = f"network: {type(e).__name__}"
         else:
@@ -63,8 +63,9 @@ def http(method, url, key_header, **kw):
                 raise CloudError(err)
             ra = r.headers.get("retry-after", "")
             if ra.replace(".", "", 1).isdigit():
-                time.sleep(min(float(ra), 60)); continue
-        time.sleep(10 * (attempt + 1))
+                time.sleep(min(float(ra), 15)); continue
+        if attempt == 0:
+            time.sleep(4)
     raise CloudError(err + " (after retries)")
 
 
@@ -94,11 +95,13 @@ class LLM:
 
     def __init__(self, backend, model=None):
         keys = load_keys()
+        self._keys = keys
+        self._free_mode = backend == "free"
         self.notes = []
         if backend == "free":
-            backend = "gemini" if keys.get("gemini") else "groq" if keys.get("groq") else "local"
+            backend = "groq" if keys.get("groq") else "gemini" if keys.get("gemini") else "local"
             if backend == "local":
-                self.notes.append("free: no gemini/groq key yet, using local")
+                self.notes.append("free: no groq/gemini key yet, using local")
         self.backend, self.model, self.key, self.last = backend, model, keys.get(backend), 0.0
         try:
             if backend in ("gemini", "groq") and not self.key:
@@ -126,12 +129,22 @@ class LLM:
         return f"{self.backend}:{self.model}"
 
     def fallback(self, why):
-        print(f"⚠️ {self.backend} unavailable ({why}) → local model {LOCAL_MODEL} for the rest of this draft")
-        self.notes.append(f"{self.backend} failed: {why}")
+        prev = self.backend
+        self.notes.append(f"{prev} failed: {why}")
+        if self._free_mode and prev == "groq" and self._keys.get("gemini"):
+            try:
+                gkey = self._keys["gemini"]
+                gmodel = self._keys.get("gemini_model") or pick_gemini(gkey)
+                print(f"⚠️ {prev} unavailable ({why}) → gemini:{gmodel} for the rest of this draft")
+                self.backend, self.model, self.key = "gemini", gmodel, gkey
+                return
+            except CloudError as ge:
+                self.notes.append(f"gemini failed: {ge}")
+        print(f"⚠️ {prev} unavailable ({why}) → local model {LOCAL_MODEL} for the rest of this draft")
         self.backend, self.model = "local", LOCAL_MODEL
 
     def __call__(self, prompt, temp):
-        if self.backend not in OLLAMA_BACKENDS:
+        while self.backend not in OLLAMA_BACKENDS:
             time.sleep(max(0.0, self.last + GAP[self.backend] - time.time()))
             try:
                 return getattr(self, self.backend)(prompt, temp)
@@ -302,6 +315,7 @@ def main():
     ap.add_argument("--llm", choices=["free", "local", "gemini", "groq", "claude", "uncensored"], default="free",
                     help="who phrases the facts (see top of file); any cloud failure falls back to the normal local model")
     ap.add_argument("--no-style", action="store_true", help="do not show approved scripts as style examples")
+    ap.add_argument("--profile", metavar="PROFILE.json", help="optional ready niche profile JSON (>=3 refs) for pacing/length hints (default OFF)")
     ap.add_argument("--model", help="model name for the chosen backend (default: local=scriptwriter, uncensored=scriptwriter-uncensored, cloud=auto-picked)")
     a = ap.parse_args()
     if a.mark:
@@ -323,9 +337,24 @@ def main():
     slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:40]
     ex = [] if a.no_style else approved_examples(exclude_slug=slug)
     print(f"style examples (approved shorts): {[e['slug'] for e in ex] or 'none yet'}")
+    hook_lo, hook_hi = 9, 16
+    line_lo, line_hi = 10, 20
+    profile_hints = None
+    if getattr(a, "profile", None):
+        import breakdown_profile as bp
+        pdoc = json.loads(Path(a.profile).read_text(encoding="utf-8"))
+        profile_hints = bp.profile_to_script_hints(pdoc)
+        if profile_hints:
+            if "hook_words" in profile_hints:
+                hook_lo, hook_hi = profile_hints["hook_words"]
+            if "line_words" in profile_hints:
+                line_lo, line_hi = profile_hints["line_words"]
+            print(f"profile hints ({profile_hints.get('niche')}, {profile_hints.get('reference_count')} refs): hook {hook_lo}-{hook_hi}w, line {line_lo}-{line_hi}w")
+        else:
+            print(f"⚠️ profile ignored ({pdoc.get('reason') or 'not ready / <3 references'})")
     segs, flags = [], []
     def not_dup(t):
-        e = words_between(9, 16, False)(t)
+        e = words_between(hook_lo, hook_hi, False)(t)
         if e:
             return e
         tw = set(re.findall(r"[a-z]+", t.lower()))
@@ -334,13 +363,13 @@ def main():
             if len(tw & fw) / max(1, len(tw | fw)) > 0.45:
                 return "it repeats one of the facts; make it a teaser that raises curiosity without restating a fact"
         return None
-    hook, ok = ask(m, f"Topic: {topic}. Facts: {flist}\nWrite ONE curiosity-raising opening teaser for a 40-second video, 9-16 words, plain spoken English. "
+    hook, ok = ask(m, f"Topic: {topic}. Facts: {flist}\nWrite ONE curiosity-raising opening teaser for a 40-second video, {hook_lo}-{hook_hi} words, plain spoken English. "
                       f"It must NOT restate any single fact; hint at the surprise only. Use no facts beyond those given. Statement, not a question."
                       + style_block(ex, "hook", "opening lines"), not_copied(ex, not_dup))
     flags.append(ok); segs.append(("hook", hook))
     for f in facts:
-        t, ok = ask(m, f"Rewrite this fact as ONE sentence of spoken narration, 10-20 words, plain English, same meaning. Add no new facts.\nFact: {f}"
-                    + style_block(ex, "middle", "narration lines"), not_copied(ex, words_between(10, 20, False)))
+        t, ok = ask(m, f"Rewrite this fact as ONE sentence of spoken narration, {line_lo}-{line_hi} words, plain English, same meaning. Add no new facts.\nFact: {f}"
+                    + style_block(ex, "middle", "narration lines"), not_copied(ex, words_between(line_lo, line_hi, False)))
         flags.append(ok); segs.append(("fact", t))
     close, ok = ask(m, f"Topic: {topic}. Write ONE memorable closing takeaway statement (8-14 words) in plain spoken English. "
                        f"No question mark, no quiz question, no relative dates like 'tomorrow' or 'tonight'."
