@@ -248,3 +248,139 @@ def test_too_similar_catches_self_repeats():
     b = "When wind pushes the tower one way, this massive ball lags behind, swinging against it"
     assert bk.too_similar(a, b)
     assert not bk.too_similar(a, "You can watch the damper from the observatory on floor 89")
+
+
+import unittest
+import breakdown as bd
+
+
+class TestBreakdownPolish16(unittest.TestCase):
+    def test_b1_no_transcript_never_claims_voice_or_music(self):
+        bd_doc = {
+            "duration": 40.0,
+            "steps": {"transcript": "skipped (--skip-transcript)", "shots": "detected", "ocr": "done", "loudness": "done"},
+            "cuts_low_confidence": False,
+            "shots": [{"n": 1, "start": 0.0, "end": 2.5}, {"n": 2, "start": 2.5, "end": 6.0}],
+            "audio": {"integrated_lufs": -14.2, "range_lu": 3.0, "voice": None},
+            "captions": {"onscreen_text_frames": 2},
+            "transcript": [],
+        }
+        rev = bd.review_breakdown(bd_doc)
+        by_id = {c["id"]: c for c in rev["checks"]}
+        self.assertIn("skipped", by_id["hook_speech"]["detail"].lower())
+        self.assertIn("no voice/music claims", by_id["sound_no_speech"]["detail"].lower())
+        self.assertNotIn("mostly speech", json.dumps(rev).lower())
+
+    def test_b2_cuts_low_confidence_on_soft_fade_case(self):
+        # 12-12 case: 2 shots detected in a 35s video -> <= 1 shot per 10s -> low confidence
+        two_shots = [{"n": 1, "start": 0.0, "end": 18.0}, {"n": 2, "start": 18.0, "end": 35.0}]
+        self.assertTrue(bd.cuts_low_confidence(two_shots, 35.0))
+        # 10 shots in 35s -> normal confidence
+        ten_shots = [{"n": i + 1, "start": i * 3.5, "end": (i + 1) * 3.5} for i in range(10)]
+        self.assertFalse(bd.cuts_low_confidence(ten_shots, 35.0))
+
+    def test_b4_review_detects_no_speech_and_passes_clean_short(self):
+        segs = [{"start": 0.2, "end": 4.0, "text": "Opening hook"}, {"start": 7.5, "end": 12.0, "text": "Second line"}]
+        bd_doc = {
+            "duration": 15.0,
+            "steps": {"transcript": "done", "shots": "detected", "ocr": "done", "loudness": "done"},
+            "cuts_low_confidence": False,
+            "shots": [{"n": 1, "start": 0.0, "end": 2.4}, {"n": 2, "start": 2.4, "end": 7.0}, {"n": 3, "start": 7.0, "end": 15.0}],
+            "audio": {"integrated_lufs": -14.0, "wpm": 155},
+            "captions": {"onscreen_text_frames": 3},
+            "transcript": segs,
+        }
+        rev = bd.review_breakdown(bd_doc)
+        by_id = {c["id"]: c for c in rev["checks"]}
+        self.assertEqual(by_id["hook_speech"]["status"], "pass")
+        self.assertEqual(by_id["hook_cut"]["status"], "pass")
+        self.assertEqual(by_id["sound_lufs"]["status"], "pass")
+        self.assertTrue(any("no speech 4.0-7.5s" in v for v in rev["verdicts"]))
+
+    def test_ocr_skipped_string_is_not_doubled(self):
+        bd_doc = {
+            "duration": 20.0,
+            "steps": {"transcript": "done", "shots": "detected", "ocr": "skipped (--skip-ocr)", "loudness": "done"},
+            "shots": [{"n": 1, "start": 0.0, "end": 5.0}],
+            "audio": {"lufs": -14.0, "wpm": 150},
+            "transcript": [{"start": 0.0, "end": 4.0, "text": "Hello world."}],
+        }
+        rev = bd.review_breakdown(bd_doc)
+        cap = next(c for c in rev["checks"] if c["id"] == "captions_text")
+        self.assertEqual(cap["detail"], "skipped (--skip-ocr)")
+        self.assertNotIn("skipped (skipped", cap["detail"])
+
+    def test_b7_b8_b10_profile_refuses_under_3_and_gap_skips_unmeasured(self):
+        import breakdown_profile as bp
+
+        ref1 = {
+            "slug": "ref_one",
+            "duration": 40.0,
+            "steps": {"transcript": "done", "shots": "detected", "ocr": "skipped (--skip-ocr)", "loudness": "done"},
+            "cuts_low_confidence": True,
+            "shots": [{"n": 1, "start": 0.0, "end": 40.0}],
+            "audio": {"lufs": -14.5, "wpm": 155},
+            "captions": {"onscreen_text_frames": 0},
+            "structure": [{"beat": "hook", "start": 0.0, "end": 4.0}, {"beat": "payoff", "start": 28.0, "end": 36.0}],
+            "transcript": [
+                {"start": 0.0, "end": 4.0, "text": "Throw a ball up and watch it slow down."},
+                {"start": 4.0, "end": 12.0, "text": "Gravity pulls every object back unless it reaches escape speed."},
+            ],
+        }
+        # B7: fewer than 3 references refuses to give averages
+        p2 = bp.build_niche_profile([ref1, ref1], "science")
+        self.assertFalse(p2["ready"])
+        self.assertIsNone(p2["averages"])
+        self.assertIn("need at least 3", p2["reason"])
+        self.assertIsNone(bp.profile_to_script_hints(p2))
+
+        # With 3 references, averages are computed ONLY for measured fields (ocr & low-conf cuts stay None)
+        p3 = bp.build_niche_profile([ref1, ref1, ref1], "science")
+        self.assertTrue(p3["ready"])
+        self.assertIsNotNone(p3["averages"]["wpm"])
+        self.assertIsNone(p3["averages"]["onscreen_text_frames"])
+        self.assertIsNone(p3["averages"]["cuts_per_min"])
+
+        # B8 + B10: gap report only compares measured fields and prints honest limits
+        target = {
+            "slug": "our_short",
+            "duration": 40.0,
+            "steps": {"transcript": "done", "shots": "detected", "ocr": "skipped (--skip-ocr)", "loudness": "done"},
+            "cuts_low_confidence": False,
+            "shots": [{"n": i, "start": i * 2.0, "end": (i + 1) * 2.0} for i in range(10)],
+            "audio": {"lufs": -14.0, "wpm": 120},
+            "structure": [{"beat": "hook", "start": 0.0, "end": 5.0}, {"beat": "payoff", "start": 36.0, "end": 40.0}],
+            "transcript": [
+                {"start": 1.2, "end": 5.0, "text": "This opening hook starts late and has a few extra words to trigger advice."},
+                {"start": 5.0, "end": 16.0, "text": " ".join(["word"] * 24) + "."},
+            ],
+        }
+        gap = bp.build_gap_report(target, p3)
+        self.assertNotIn("onscreen_text_frames", gap["compared_fields"])
+        self.assertNotIn("cuts_per_min", gap["compared_fields"])
+        self.assertIn("onscreen_text_frames", gap["skipped_fields"])
+        self.assertTrue(len(gap["edits"]) >= 2)
+        for ed in gap["edits"]:
+            self.assertIn(ed["field"], gap["compared_fields"])
+        self.assertIn("Craft metrics only", gap["limits"])
+        self.assertIn("promise of views", gap["limits"].lower())
+
+    def test_b9_script_gen_hints_off_unchanged_and_opt_in_bounds(self):
+        import breakdown_profile as bp
+        import script_gen as sg
+        # Default (hints off) keeps original 9-16 hook and 10-20 line bounds
+        self.assertIsNone(bp.profile_to_script_hints(None))
+        self.assertIsNone(bp.profile_to_script_hints({"ready": False, "averages": {"hook_words": 10}}))
+        # Ready profile (>=3 refs) returns clamped safe hints
+        hints = bp.profile_to_script_hints({
+            "ready": True,
+            "niche": "science",
+            "reference_count": 3,
+            "averages": {"hook_words": 11, "median_line_words": 14, "payoff_pct": 70.0},
+        })
+        self.assertEqual(hints["hook_words"], (8, 14))
+        self.assertEqual(hints["line_words"], (10, 18))
+        self.assertEqual(hints["payoff_pct"], 70.0)
+        # Check script_gen CLI accepts --profile (default None)
+        src = (Path(__file__).resolve().parent.parent / "script_gen.py").read_text(encoding="utf-8")
+        self.assertIn('"--profile"', src)
