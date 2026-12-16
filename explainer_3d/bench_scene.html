@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>EXPLAINER-3D-15 Phase 0 Benchmark Scene</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #04060b;
+    font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  }
+  #gl {
+    position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+  }
+  #hud {
+    position: fixed; inset: 0; pointer-events: none;
+    display: flex; flex-direction: column; align-items: center;
+  }
+  .title-block {
+    margin-top: 9%;
+    text-align: center;
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  .pill {
+    display: inline-block;
+    background: #c6ff00;
+    color: #090d14;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    font-size: 2.3vw;
+    padding: 0.65vw 1.8vw;
+    border-radius: 6px;
+    box-shadow: 0 0 28px rgba(198, 255, 0, 0.45);
+    margin-bottom: 1.8vw;
+  }
+  .headline {
+    color: #c6ff00;
+    font-weight: 900;
+    font-size: 7.4vw;
+    line-height: 1.02;
+    letter-spacing: -0.02em;
+    text-shadow: 0 0 36px rgba(198, 255, 0, 0.35);
+  }
+  .subhead {
+    color: #f4f7fb;
+    font-weight: 600;
+    font-size: 3.1vw;
+    letter-spacing: 0.14em;
+    margin-top: 1.1vw;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">
+  <div class="title-block" id="titleBlock">
+    <div class="pill">BENCHMARK · 3D EXPLAINER</div>
+    <div class="headline">CORE COLLAPSE</div>
+    <div class="subhead">CONCENTRIC SHELLS &amp; GRAVITY WELL</div>
+  </div>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById("gl");
+  const titleBlock = document.getElementById("titleBlock");
+  const gl = canvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: true, powerPreference: "high-performance" })
+          || canvas.getContext("webgl", { antialias: true, preserveDrawingBuffer: true, powerPreference: "high-performance" });
+
+  let rendererInfo = { vendor: "unknown", renderer: "unknown", webgl: gl ? (gl instanceof WebGL2RenderingContext ? "webgl2" : "webgl1") : "none" };
+  if (gl) {
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    if (dbg) {
+      rendererInfo.vendor = gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || "unknown";
+      rendererInfo.renderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "unknown";
+    } else {
+      rendererInfo.vendor = gl.getParameter(gl.VENDOR) || "unknown";
+      rendererInfo.renderer = gl.getParameter(gl.RENDERER) || "unknown";
+    }
+  }
+  window.getWebGLInfo = () => rendererInfo;
+
+  if (!gl) {
+    window.renderFrame = () => false;
+    return;
+  }
+
+  // Deterministic PRNG (Mulberry32)
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Minimal 4x4 matrix math
+  function mat4Perspective(fovy, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
+  }
+  function mat4Mul(a, b) {
+    const o = new Float32Array(16);
+    for (let i = 0; i < 4; i++)
+      for (let j = 0; j < 4; j++)
+        o[j * 4 + i] = a[i] * b[j * 4] + a[4 + i] * b[j * 4 + 1] + a[8 + i] * b[j * 4 + 2] + a[12 + i] * b[j * 4 + 3];
+    return o;
+  }
+  function mat4Translate(x, y, z) {
+    return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]);
+  }
+  function mat4RotY(a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]);
+  }
+  function mat4RotX(a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]);
+  }
+
+  function compile(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  }
+  function link(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  }
+
+  // 1) Lit 3D Cutaway Sphere shader (with concentric shell colouring + rim glow)
+  const sphereProg = link(`
+    attribute vec3 aPos;
+    attribute vec3 aNorm;
+    uniform mat4 uMVP;
+    uniform mat4 uModel;
+    varying vec3 vNorm;
+    varying vec3 vLocal;
+    void main() {
+      vLocal = aPos;
+      vNorm = normalize(mat3(uModel) * aNorm);
+      gl_Position = uMVP * vec4(aPos, 1.0);
+    }
+  `, `
+    precision highp float;
+    varying vec3 vNorm;
+    varying vec3 vLocal;
+    uniform vec3 uColor;
+    uniform float uEmissive;
+    void main() {
+      vec3 L = normalize(vec3(0.55, 0.75, 0.65));
+      vec3 V = vec3(0.0, 0.0, 1.0);
+      float diff = max(dot(vNorm, L), 0.14);
+      float rim = pow(1.0 - max(dot(vNorm, V), 0.0), 2.6);
+      vec3 col = uColor * diff + uColor * uEmissive + vec3(0.55, 0.78, 1.0) * rim * 0.45;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `);
+
+  // 2) Line / Grid / Chevron / Star shader (with additive bloom-style glow)
+  const lineProg = link(`
+    attribute vec3 aPos;
+    attribute vec3 aCol;
+    attribute float aSize;
+    uniform mat4 uMVP;
+    varying vec3 vCol;
+    void main() {
+      vCol = aCol;
+      gl_Position = uMVP * vec4(aPos, 1.0);
+      gl_PointSize = aSize;
+    }
+  `, `
+    precision highp float;
+    varying vec3 vCol;
+    uniform float uAlpha;
+    uniform int uIsPoint;
+    void main() {
+      float a = uAlpha;
+      if (uIsPoint == 1) {
+        float d = length(gl_PointCoord - vec2(0.5));
+        if (d > 0.5) discard;
+        a *= smoothstep(0.5, 0.05, d);
+      }
+      gl_FragColor = vec4(vCol, a);
+    }
+  `);
+
+  // Build cutaway sphere mesh (octant removed: x > 0 && y > 0 && z > 0)
+  function buildCutawayShell(radius, latSteps, lonSteps, cutOctant) {
+    const pos = [], norm = [], idx = [];
+    for (let i = 0; i <= latSteps; i++) {
+      const th = (i / latSteps) * Math.PI;
+      const st = Math.sin(th), ct = Math.cos(th);
+      for (let j = 0; j <= lonSteps; j++) {
+        const ph = (j / lonSteps) * Math.PI * 2;
+        const sp = Math.sin(ph), cp = Math.cos(ph);
+        const nx = cp * st, ny = ct, nz = sp * st;
+        pos.push(nx * radius, ny * radius, nz * radius);
+        norm.push(nx, ny, nz);
+      }
+    }
+    const row = lonSteps + 1;
+    for (let i = 0; i < latSteps; i++) {
+      for (let j = 0; j < lonSteps; j++) {
+        const a = i * row + j, b = a + 1, c = a + row, d = c + 1;
+        if (cutOctant) {
+          const mx = (pos[a * 3] + pos[d * 3]) * 0.5;
+          const my = (pos[a * 3 + 1] + pos[d * 3 + 1]) * 0.5;
+          const mz = (pos[a * 3 + 2] + pos[d * 3 + 2]) * 0.5;
+          if (mx > 0.02 && my > 0.02 && mz > 0.02) continue;
+        }
+        idx.push(a, c, b, b, c, d);
+      }
+    }
+    const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pos), gl.STATIC_DRAW);
+    const nb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, nb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(norm), gl.STATIC_DRAW);
+    const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+    return { vb, nb, ib, count: idx.length };
+  }
+
+  const shells = [
+    { mesh: buildCutawayShell(1.18, 40, 56, true),  color: [0.46, 0.64, 0.96], emissive: 0.10 },
+    { mesh: buildCutawayShell(0.88, 32, 48, true),  color: [0.95, 0.62, 0.22], emissive: 0.22 },
+    { mesh: buildCutawayShell(0.58, 28, 40, true),  color: [1.00, 0.80, 0.28], emissive: 0.35 },
+    { mesh: buildCutawayShell(0.30, 24, 32, false), color: [1.00, 0.98, 0.90], emissive: 0.72 },
+  ];
+
+  // Build 64x64 warped gravity-well grid (horizontal + vertical lines)
+  function buildWarpedGrid(n, depth) {
+    const pos = [], col = [];
+    const half = 4.2;
+    const zOf = (x, y) => {
+      const r2 = x * x + y * y;
+      return -depth / (0.35 + r2 * 0.85);
+    };
+    for (let i = 0; i <= n; i++) {
+      const u = -half + (i / n) * half * 2;
+      for (let j = 0; j < n; j++) {
+        const v0 = -half + (j / n) * half * 2;
+        const v1 = -half + ((j + 1) / n) * half * 2;
+        // X-line
+        const y0 = zOf(v0, u), y1 = zOf(v1, u);
+        pos.push(v0, y0, u, v1, y1, u);
+        const g0 = Math.min(1.0, Math.abs(y0) * 0.45);
+        col.push(0.20 + g0 * 0.55, 0.42 + g0 * 0.55, 0.62 + g0 * 0.25,
+                 0.20 + g0 * 0.55, 0.42 + g0 * 0.55, 0.62 + g0 * 0.25);
+        // Z-line
+        const z0 = zOf(u, v0), z1 = zOf(u, v1);
+        pos.push(u, z0, v0, u, z1, v1);
+        const g1 = Math.min(1.0, Math.abs(z0) * 0.45);
+        col.push(0.20 + g1 * 0.55, 0.42 + g1 * 0.55, 0.62 + g1 * 0.25,
+                 0.20 + g1 * 0.55, 0.42 + g1 * 0.55, 0.62 + g1 * 0.25);
+      }
+    }
+    return { pos: new Float32Array(pos), col: new Float32Array(col), count: pos.length / 3 };
+  }
+  const gridVB = gl.createBuffer(), gridCB = gl.createBuffer();
+
+  // Procedural starfield (1400 stars)
+  const rng = mulberry32(42);
+  const starPos = [], starCol = [], starSize = [];
+  for (let i = 0; i < 1400; i++) {
+    const x = (rng() - 0.5) * 18, y = (rng() - 0.5) * 26, z = -4 - rng() * 14;
+    starPos.push(x, y, z);
+    const b = 0.45 + rng() * 0.55;
+    starCol.push(b * (0.85 + rng() * 0.15), b * (0.88 + rng() * 0.12), b);
+    starSize.push(1.2 + rng() * 2.8);
+  }
+  const starVB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, starVB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(starPos), gl.STATIC_DRAW);
+  const starCB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, starCB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(starCol), gl.STATIC_DRAW);
+  const starSB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, starSB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(starSize), gl.STATIC_DRAW);
+
+  // ~200 animated inward-pointing chevron sprites around the sphere
+  const N_CHEVRONS = 200;
+  const chevSeeds = Array.from({ length: N_CHEVRONS }, () => {
+    const th = Math.acos(2 * rng() - 1);
+    const ph = rng() * Math.PI * 2;
+    return { dx: Math.sin(th) * Math.cos(ph), dy: Math.cos(th), dz: Math.sin(th) * Math.sin(ph), phase: rng() };
+  });
+  const chevVB = gl.createBuffer(), chevCB = gl.createBuffer();
+
+  // Glow halo billboards around core (additive passes)
+  const haloPos = new Float32Array([0, 0.25, 0, 0, -2.05, 0]);
+  const haloCol = new Float32Array([0.78, 1.0, 0.25, 0.55, 0.85, 1.0]);
+  const haloSize = new Float32Array([360, 210]);
+  const haloVB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, haloVB); gl.bufferData(gl.ARRAY_BUFFER, haloPos, gl.STATIC_DRAW);
+  const haloCB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, haloCB); gl.bufferData(gl.ARRAY_BUFFER, haloCol, gl.STATIC_DRAW);
+  const haloSB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, haloSB); gl.bufferData(gl.ARRAY_BUFFER, haloSize, gl.STATIC_DRAW);
+
+  window.renderFrame = function renderFrame(frameIdx) {
+    const w = window.innerWidth, h = window.innerHeight;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+    }
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0.016, 0.024, 0.045, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    const t = frameIdx / 30.0; // virtual 30 fps clock
+    const proj = mat4Perspective(42 * Math.PI / 180, w / h, 0.1, 100.0);
+    const view = mat4Translate(0, 0, -6.2 + Math.sin(t * 0.5) * 0.25);
+
+    // 1. Starfield
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.useProgram(lineProg);
+    const lMVP = gl.getUniformLocation(lineProg, "uMVP");
+    const lAlpha = gl.getUniformLocation(lineProg, "uAlpha");
+    const lIsPt = gl.getUniformLocation(lineProg, "uIsPoint");
+    const aLPos = gl.getAttribLocation(lineProg, "aPos");
+    const aLCol = gl.getAttribLocation(lineProg, "aCol");
+    const aLSize = gl.getAttribLocation(lineProg, "aSize");
+
+    gl.uniformMatrix4fv(lMVP, false, mat4Mul(proj, mat4Mul(view, mat4RotY(t * 0.04))));
+    gl.uniform1f(lAlpha, 0.85);
+    gl.uniform1i(lIsPt, 1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, starVB); gl.enableVertexAttribArray(aLPos); gl.vertexAttribPointer(aLPos, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, starCB); gl.enableVertexAttribArray(aLCol); gl.vertexAttribPointer(aLCol, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, starSB); gl.enableVertexAttribArray(aLSize); gl.vertexAttribPointer(aLSize, 1, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.POINTS, 0, 1400);
+
+    // 2. 64x64 Warped gravity-well grid (lower half)
+    const grid = buildWarpedGrid(64, 1.45 + 0.35 * Math.sin(t * 1.1));
+    const gridModel = mat4Mul(mat4Translate(0, -1.55, -0.4), mat4Mul(mat4RotX(0.52), mat4RotY(t * 0.15)));
+    gl.uniformMatrix4fv(lMVP, false, mat4Mul(proj, mat4Mul(view, gridModel)));
+    gl.uniform1f(lAlpha, 0.55);
+    gl.uniform1i(lIsPt, 0);
+    gl.disableVertexAttribArray(aLSize);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gridVB); gl.bufferData(gl.ARRAY_BUFFER, grid.pos, gl.DYNAMIC_DRAW); gl.vertexAttribPointer(aLPos, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gridCB); gl.bufferData(gl.ARRAY_BUFFER, grid.col, gl.DYNAMIC_DRAW); gl.vertexAttribPointer(aLCol, 3, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.LINES, 0, grid.count);
+
+    // 3. Lit 3D Cutaway Sphere with concentric shells
+    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.useProgram(sphereProg);
+    const sMVP = gl.getUniformLocation(sphereProg, "uMVP");
+    const sModel = gl.getUniformLocation(sphereProg, "uModel");
+    const sCol = gl.getUniformLocation(sphereProg, "uColor");
+    const sEm = gl.getUniformLocation(sphereProg, "uEmissive");
+    const aSPos = gl.getAttribLocation(sphereProg, "aPos");
+    const aSNorm = gl.getAttribLocation(sphereProg, "aNorm");
+
+    const sphModel = mat4Mul(mat4Translate(0, 0.25, 0), mat4Mul(mat4RotX(0.28), mat4RotY(0.55 + t * 0.45)));
+    gl.uniformMatrix4fv(sMVP, false, mat4Mul(proj, mat4Mul(view, sphModel)));
+    gl.uniformMatrix4fv(sModel, false, sphModel);
+
+    for (const sh of shells) {
+      gl.uniform3fv(sCol, sh.color);
+      gl.uniform1f(sEm, sh.emissive);
+      gl.bindBuffer(gl.ARRAY_BUFFER, sh.mesh.vb); gl.enableVertexAttribArray(aSPos); gl.vertexAttribPointer(aSPos, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, sh.mesh.nb); gl.enableVertexAttribArray(aSNorm); gl.vertexAttribPointer(aSNorm, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sh.mesh.ib);
+      gl.drawElements(gl.TRIANGLES, sh.mesh.count, gl.UNSIGNED_SHORT, 0);
+    }
+
+    // 4. ~200 animated inward-pointing chevrons
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.useProgram(lineProg);
+    const chevP = new Float32Array(N_CHEVRONS * 12);
+    const chevC = new Float32Array(N_CHEVRONS * 12);
+    for (let i = 0; i < N_CHEVRONS; i++) {
+      const c = chevSeeds[i];
+      const prog = (c.phase + t * 0.55) % 1.0;
+      const r = 2.05 - prog * 0.78;
+      const tipX = c.dx * r, tipY = c.dy * r + 0.25, tipZ = c.dz * r;
+      // Tangent perpendicular vector for V-chevron arms
+      const tx = -c.dz, ty = 0.0, tz = c.dx;
+      const tlen = Math.hypot(tx, ty, tz) || 1.0;
+      const ux = (tx / tlen) * 0.075, uz = (tz / tlen) * 0.075;
+      const back = 0.11;
+      const bX = tipX + c.dx * back, bY = tipY + c.dy * back, bZ = tipZ + c.dz * back;
+      const o = i * 12;
+      chevP[o] = tipX; chevP[o+1] = tipY; chevP[o+2] = tipZ;
+      chevP[o+3] = bX + ux; chevP[o+4] = bY + 0.04; chevP[o+5] = bZ + uz;
+      chevP[o+6] = tipX; chevP[o+7] = tipY; chevP[o+8] = tipZ;
+      chevP[o+9] = bX - ux; chevP[o+10] = bY - 0.04; chevP[o+11] = bZ - uz;
+      const fade = Math.sin(prog * Math.PI);
+      for (let k = 0; k < 12; k += 3) {
+        chevC[o+k] = 0.78 * fade; chevC[o+k+1] = 1.0 * fade; chevC[o+k+2] = 0.35 * fade;
+      }
+    }
+    gl.uniformMatrix4fv(lMVP, false, mat4Mul(proj, view));
+    gl.uniform1f(lAlpha, 0.9);
+    gl.uniform1i(lIsPt, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, chevVB); gl.bufferData(gl.ARRAY_BUFFER, chevP, gl.DYNAMIC_DRAW); gl.vertexAttribPointer(aLPos, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, chevCB); gl.bufferData(gl.ARRAY_BUFFER, chevC, gl.DYNAMIC_DRAW); gl.vertexAttribPointer(aLCol, 3, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.LINES, 0, N_CHEVRONS * 4);
+
+    // 5. Additive bloom / glow halo pass
+    gl.disable(gl.DEPTH_TEST);
+    gl.uniform1f(lAlpha, 0.24);
+    gl.uniform1i(lIsPt, 1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, haloVB); gl.vertexAttribPointer(aLPos, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, haloCB); gl.vertexAttribPointer(aLCol, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, haloSB); gl.enableVertexAttribArray(aLSize); gl.vertexAttribPointer(aLSize, 1, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.POINTS, 0, 2);
+
+    // 6. Editorial HTML title block fade-in
+    const op = Math.min(1.0, t / 0.6);
+    titleBlock.style.opacity = op.toFixed(3);
+    titleBlock.style.transform = `translateY(${((1 - op) * 18).toFixed(1)}px)`;
+
+    gl.finish();
+    return true;
+  };
+})();
+</script>
+</body>
+</html>

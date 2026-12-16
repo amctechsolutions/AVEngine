@@ -552,6 +552,24 @@ def main():
             img = sd / f"s{i}.jpg"
             prompt = (s.get("prompt") or s.get("text") or "") + STYLE
             # B3: Motion-graphics scene (free; stock background optional, never fails without stock)
+            if isinstance(s.get("explainer"), dict):
+                from explainer_3d.render import render_scene as _render_explainer_scene
+                clip = sd / f"c{i}.mp4"
+                _render_explainer_scene(s["explainer"], d, clip, ff=ff)
+                clips.append(clip)
+                licenses.append({
+                    "scene": i + 1,
+                    "media_type": "explainer",
+                    "provider": "in-house",
+                    "id": f"explainer:{s['explainer'].get('type', '3d')}",
+                    "title": s.get("label") or f"explainer scene {i + 1}",
+                    "author": "in-house",
+                    "page": "",
+                    "license": "in-house 3D explainer (procedural WebGL)",
+                })
+                print(f"  🌐 scene {i+1}/{len(segs)} explainer '{s['explainer'].get('type', '3d')}' ({d:.1f}s)")
+                continue
+
             if isinstance(s.get("graphic"), dict):
                 bg_clip = None
                 if a.backend == "stock" and not a.dry_run and (s.get("query") or s.get("clip")):
@@ -701,7 +719,7 @@ def main():
     pace_reframes = []
     if a.pace != "off":  # off = no call at all: clips go to join_clips exactly as before
         t_pace = time.time()
-        stock_scenes = {l["scene"] - 1 for l in licenses if isinstance(l.get("scene"), int) and l.get("media_type") not in ("image", "graphic") and l.get("provider") != "in-house"}
+        stock_scenes = {l["scene"] - 1 for l in licenses if isinstance(l.get("scene"), int) and l.get("media_type") not in ("image", "graphic", "explainer") and l.get("provider") != "in-house"}
         for i, c in enumerate(clips):
             pc, ts = fin.pace_clip(c, sd / f"p{i}.mp4", ff, a.pace, seed=i, ffp=ffp,
                                    tail=xf if i < len(clips) - 1 else 0.0, still=i not in stock_scenes)
