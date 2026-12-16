@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.continuumunseen.auto-drafts</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-u</string>
+    <string>/Users/user/AVEngine/auto_pipeline.py</string>
+    <string>--daily</string>
+    <string>--max-drafts</string>
+    <string>2</string>
+    <string>--captions</string>
+    <string>classic</string>
+    <string>--music</string>
+    <string>auto</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/user/AVEngine</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/user/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <!-- Runs once daily at 07:00 local time (CST) as a User Agent (not root). -->
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>7</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <false/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/user/faceless_content/auto_runs/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/user/faceless_content/auto_runs/launchd.err.log</string>
+</dict>
+</plist>

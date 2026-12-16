@@ -10,7 +10,16 @@ kinetic captions, sub-bass bed) for any script.
 import argparse, asyncio, json, re, shutil, subprocess, sys, time
 from pathlib import Path
 import viral_recreation_caesar as vr
+import finishing as fin
 from ai_video_engine import load_keys
+
+NO_SPEND = False  # --no-spend: render only from cached voice/images; any paid call raises NoSpend instead
+VOICE_USED = None  # the voice that actually spoke (Edge fallback included), recorded in render.json
+DRY_RUN = False  # --dry-run is a free preview: it implies NO_SPEND, and an uncached English voice falls back to Edge
+
+
+class NoSpend(Exception):
+    """A paid call was needed while --no-spend was on."""
 
 STYLE = ", cinematic vertical shot, dramatic lighting, 4k photorealistic, highly detailed"
 
@@ -79,6 +88,8 @@ def synthesize_elevenlabs(text: str, audio_path: Path, voice_name_or_id: str = "
         print(f"📦 [TTS Cache Hit] {voice_name_or_id}")
         shutil.copy2(c_mp3, audio_path)
         return json.loads(c_meta.read_text())
+    if NO_SPEND:
+        raise NoSpend(f"ElevenLabs voice not cached for this text/voice ({voice_name_or_id}); --no-spend refuses to synthesize")
     print(f"🎙️ Synthesizing Human-Grade Voiceover via ElevenLabs (Voice: {voice_name_or_id})...")
 
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/with-timestamps"
@@ -155,12 +166,20 @@ def synthesize_voiceover(text: str, audio_path: Path, voice: str = "adam", voice
     L = LANGS[lang]
     if lang != "en" or (voice_backend == "elevenlabs") or (voice_backend == "auto" and has_el and not voice.startswith("en-")):
         try:
-            return synthesize_elevenlabs(text, audio_path, voice_name_or_id=voice, model=L.get("model", "eleven_multilingual_v2"), cjk=L["tier"] == "cjk")
+            res = synthesize_elevenlabs(text, audio_path, voice_name_or_id=voice, model=L.get("model", "eleven_multilingual_v2"), cjk=L["tier"] == "cjk")
+            global VOICE_USED
+            VOICE_USED = f"elevenlabs:{voice}"
+            return res
+        except NoSpend:
+            if not (DRY_RUN and lang == "en"):
+                raise
+            print("ℹ️ dry run: ElevenLabs voice not cached; previewing with the free Edge voice instead.")
         except Exception as e:
             if lang != "en":
                 raise RuntimeError(f"ElevenLabs failed for '{lang}' (no fallback voice): {e}")
             print(f"⚠️ ElevenLabs voiceover failed ({e}); falling back to Edge-TTS.")
     edge_voice = voice if voice.startswith("en-") else "en-US-ChristopherNeural"
+    globals()["VOICE_USED"] = f"edge:{edge_voice}"
     return asyncio.run(synthesize_edge_tts(text, audio_path, voice=edge_voice))
 
 
@@ -241,6 +260,8 @@ def fal_image(prompt, out):
         print(f"📦 [Cache Hit] {cached.name}")
         shutil.copy2(cached, out)
         return
+    if NO_SPEND:
+        raise NoSpend("Fal image not cached; --no-spend refuses to generate")
     fal_key = load_keys().get("fal")
     if not fal_key:
         raise BackendFatal("Missing FAL API key")
@@ -287,6 +308,108 @@ def placeholder(img, i, label):
     im.save(img)
 
 
+DESK_STATE = Path.home() / "faceless_content" / "desk_state.json"
+
+
+def _load_desk_picks(slug):
+    """Read owner hero_pick / hero_take from Studio Desk state (read-only)."""
+    if not DESK_STATE.is_file():
+        return {}
+    try:
+        st = json.loads(DESK_STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+    for prefix in (f"short:spec:{slug}", f"short:draft:{slug}"):
+        if isinstance(st.get(prefix), dict):
+            return st[prefix]
+    return {}
+
+
+def _resolve_picked_hero_clip(picks, scene_num):
+    """Return (clip_path, prov_path, model) if desk_state.hero_take.clip_id points to a cached clip in ai_video.CACHE."""
+    import ai_video as av
+    ht = picks.get("hero_take")
+    if not isinstance(ht, dict):
+        return None
+    if ht.get("scene") is not None and int(ht["scene"]) != int(scene_num):
+        return None
+    cid = str(ht.get("clip_id") or ht.get("id") or "").strip()
+    if not cid or not re.match(r"^[a-z0-9_\-]{6,64}$", cid):
+        return None
+    mp4, prov = av.CACHE / f"{cid}.mp4", av.CACHE / f"{cid}.json"
+    if mp4.is_file():
+        model = None
+        if prov.is_file():
+            try:
+                model = json.loads(prov.read_text()).get("model")
+            except (OSError, ValueError):
+                pass
+        return mp4, (prov if prov.is_file() else None), model
+    return None
+
+
+def _try_ai_video_scene(spec, spec_path, seg, scene_num, dur, out_clip, desk_picks, ai_video_mode,
+                        confirm_spend=False, max_usd=None, ff=None):
+    """Try to produce an AI video clip for scene_num. Returns {scene, model, provenance} or None (fall through)."""
+    import ai_video as av
+    model_for_scene = "kling-v3-pro" if seg.get("hero") else None
+    takes_for_scene = 2 if seg.get("hero") else 1
+
+    # 1. Pure cache lookup (never hits spend gate — works under --no-spend)
+    picked = _resolve_picked_hero_clip(desk_picks, scene_num) if seg.get("hero") else None
+    if not picked:
+        picked = av.cached_clip_for(spec, scene_num, model=model_for_scene)
+    if picked:
+        src_mp4, src_prov, src_model = picked
+        av.fit_clip(src_mp4, dur, out_clip, ff=ff)
+        print(f"  🎬 scene {scene_num}: cached AI clip ({src_mp4.name}, {dur:.1f}s)")
+        return {"scene": scene_num, "model": src_model or (model_for_scene or av.get_model()[0]),
+                "provenance": str(src_prov) if src_prov else None}
+
+    # 2. Under NO_SPEND (or missing confirm_spend), never call generate(); fall back cleanly
+    if NO_SPEND:
+        print(f"  ↪ scene {scene_num}: AI clip not generated (no-spend is on); using still/placeholder")
+        return None
+    try:
+        gen_res = av.generate(
+            spec_path, [scene_num], model_for_scene, max_usd,
+            confirm_spend=confirm_spend, takes=takes_for_scene,
+        )
+    except av.SpendRefused as ex:
+        print(f"  ↪ scene {scene_num}: AI clip not generated ({ex}); using still/placeholder")
+        return None
+    chosen = gen_res[0]
+    av.fit_clip(chosen["clip"], dur, out_clip, ff=ff)
+    print(f"  🎬 scene {scene_num}: generated AI video ({dur:.1f}s)")
+    return {"scene": scene_num, "model": model_for_scene or av.get_model()[0],
+            "provenance": chosen["provenance"]}
+
+
+def _render_graphic_scene(graphic, dur, out_clip, bg_clip=None, ff=None):
+    """Render a segment's motion-graphics dict via motion_graphics.render (free; background optional)."""
+    import motion_graphics as mg
+    bg = bg_clip
+    if bg_clip is not None and graphic.get("type") in ("label", "map_pin"):
+        frame_png = Path(out_clip).with_suffix(".bg.png")
+        subprocess.run(
+            [ff or shutil.which("ffmpeg") or str(Path.home() / "bin" / "ffmpeg"),
+             "-y", "-loglevel", "error", "-ss", "0.2", "-i", str(bg_clip), "-frames:v", "1", str(frame_png)],
+            check=True, capture_output=True,
+        )
+        bg = frame_png
+    return mg.render(graphic, dur, out_clip, background=bg)
+
+
+_INTERMEDIATE_RE = re.compile(r"^(?:(?:c\d+|p\d+|bg|bg_g\d+)\.mp4|c\d+\.bg\.png|s\d+\.jpg|th\d+\.png)$")
+
+
+def _cleanup_intermediates(sd):
+    """Remove per-scene and pacing intermediates after a successful final encode."""
+    for p in Path(sd).iterdir():
+        if p.is_file() and _INTERMEDIATE_RE.match(p.name):
+            p.unlink(missing_ok=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--spec")
@@ -300,9 +423,27 @@ def main():
     ap.add_argument("--voice", help="ElevenLabs voice name (liam, brian, george, adam, charlie...) or id; or an en-US-*Neural Edge voice")
     ap.add_argument("--audition", nargs="*", metavar="VOICE", help="render the first line in several voices, then exit")
     ap.add_argument("--voice-backend", choices=["auto", "elevenlabs", "edge"], default="auto", help="TTS voice backend (default auto)")
+    ap.add_argument("--ai-placeholder", action="store_true", help="with --no-spend: an uncached AI scene gets a labelled placeholder card instead of stopping; the render is marked never-publishable")
+    ap.add_argument("--no-spend", action="store_true", help="use only cached voice/images; fail instead of any paid API call or GPU pod")
+    ap.add_argument("--transitions", choices=["crossfade", "none"], default="crossfade")
+    ap.add_argument("--captions", choices=["highlight", "classic"], help="highlight = word-by-word; classic = old 3-word cards (default: highlight for English only; other languages stay classic until each is checked)")
+    ap.add_argument("--audio", choices=["mastered", "classic"], default="mastered", help="mastered = music bed (if any) + -14 LUFS; classic = old 55 Hz hum mix")
+    ap.add_argument("--pace", choices=["off", "calm", "fast"], default=None, help="motion: slow push + punch-in reframes every ~1.5-2 s (default: spec 'pace' field, else off)")
+    ap.add_argument("--sfx", choices=["off", "on"], default=None, help="in-house SFX: whooshes on cuts, hit on the reveal scene (default: spec 'sfx' field, else off)")
+    ap.add_argument("--sfx-reveal", type=int, default=None, help="1-based scene that gets the reveal hit; 0 = none (default: spec 'sfx_reveal', else the last scene)")
+    ap.add_argument("--music", help="track name from ~/faceless_content/music/library.json, 'auto' (rotate licensed tracks), or 'none' (default: spec 'music' field)")
+    ap.add_argument("--allow-unverified-music", action="store_true", help="allow tracks in library.json whose notes say licence verification is still pending")
+    ap.add_argument("--ai-video", choices=["off", "hero", "all"], default="off", help="AI video clips: off (default), hero (picked hero scene via Kling v3 Pro), all (hero + other ai scenes via MiniMax)")
+    ap.add_argument("--confirm-spend", action="store_true", help="allow paid AI video generation when --ai-video is hero/all")
+    ap.add_argument("--max-usd", type=float, default=None, help="maximum USD budget for paid AI video generation")
     a = ap.parse_args()
+    global NO_SPEND, DRY_RUN
+    DRY_RUN = a.dry_run
+    NO_SPEND = a.no_spend or a.dry_run  # a dry run must never cost money
     spec = json.loads(Path(a.spec).read_text()) if a.spec else SAMPLE
     if a.audition is not None:
+        if NO_SPEND:
+            sys.exit("❌ --audition always calls ElevenLabs; not allowed with --no-spend")
         out_dir = vr.BASE_DIR / "audition"; out_dir.mkdir(parents=True, exist_ok=True)
         for v in (a.audition or ["liam", "brian", "george", "charlie"]):
             f = out_dir / f"{v}.mp3"
@@ -310,10 +451,21 @@ def main():
             print("🔊", f)
         return
     local_only = bool(spec.get("local_only"))  # local-model drafts: render freely, but only into local_only/ (never the publish folder)
+    if spec.get("photo_reel"):
+        consent = spec.get("owner_consent")
+        if not isinstance(consent, dict) or not str(consent.get("at") or "").strip() or not str(consent.get("text") or "").strip():
+            sys.exit("❌ Photo reel requires owner_consent tick ('at' and 'text') in the spec before rendering.")
     if spec.get("needs_fact_check") and not (a.allow_unchecked or local_only):
         sys.exit("❌ This spec is an unchecked draft (needs_fact_check: true). Verify its claims, then remove the flag "
                  "(or pass --allow-unchecked for a preview you will NOT publish).")
     segs = spec["segments"]
+    # pace / sfx: CLI wins, then the spec, then off
+    a.pace = a.pace or spec.get("pace") or "off"
+    a.sfx = a.sfx or ("on" if spec.get("sfx") in (True, "on") else "off")
+    if a.pace not in ("off", *fin.PACE_STYLES):
+        sys.exit(f"❌ spec 'pace' must be off, calm or fast (got {a.pace!r})")
+    if a.sfx_reveal is None:
+        a.sfx_reveal = spec.get("sfx_reveal", len(segs))
     lang = a.lang.lower()
     if lang in UNSUPPORTED:
         sys.exit(f"❌ {UNSUPPORTED[lang]} ({lang}): voice works, but captions need complex-text shaping this Mac's Pillow lacks. Not supported yet.")
@@ -385,19 +537,101 @@ def main():
             edges.append(hit["end"] if hit else edges[-1] + 3.0)
             start += len(sg["text"]) + 1
         edges.append(total)
-    durs = [max(edges[i + 1] - edges[i], 0.8) for i in range(len(segs))]
+    durs = [fin.frame_round(max(edges[i + 1] - edges[i], 0.8)) for i in range(len(segs))]
+    if sum(durs) < total:  # whole-frame rounding must never leave the end of the narration without picture
+        durs[-1] = fin.frame_round(durs[-1] + total - sum(durs) + 1 / fin.FPS)
+    xf = fin.FADE if a.transitions == "crossfade" else 0.0
+    clip_durs = [d + (xf if i < len(durs) - 1 else 0.0) for i, d in enumerate(durs)]
 
-    clips, used_stock, licenses = [], set(), []
+    clips, used_stock, licenses, placeholders, ai_clips = [], set(), [], [], []
+    desk_picks = _load_desk_picks(spec["slug"])
     prov_list = None if a.stock_sources == "auto" else [x.strip() for x in a.stock_sources.split(",") if x.strip()]
     pod = None  # started lazily, only if some scene is not cached
     try:
-        for i, (s, d) in enumerate(zip(segs, durs)):
+        for i, (s, d) in enumerate(zip(segs, clip_durs)):
             img = sd / f"s{i}.jpg"
-            prompt = s["prompt"] + STYLE
-            if a.backend == "stock" and not a.dry_run and not s.get("ai"):  # "ai": true forces an AI illustration for this scene
+            prompt = (s.get("prompt") or s.get("text") or "") + STYLE
+            # B3: Motion-graphics scene (free; stock background optional, never fails without stock)
+            if isinstance(s.get("graphic"), dict):
+                bg_clip = None
+                if a.backend == "stock" and not a.dry_run and (s.get("query") or s.get("clip")):
+                    try:
+                        import stock_footage as sf
+                        q = s.get("query") or ""
+                        pin = s.get("clip", "")
+                        hit = sf.nasa_by_id(pin.split(":", 1)[1]) if pin.startswith("nasa:") else (
+                            sf.search(q, min_dur=min(d, 4.0), exclude=used_stock, providers=prov_list) if q else None
+                        )
+                        if hit:
+                            used_stock.add(hit["id"])
+                            bg_clip = sd / f"bg_g{i}.mp4"
+                            sf.make_clip(sf.fetch(hit), d, bg_clip, ff)
+                            licenses.append({"scene": i + 1, **hit})
+                    except Exception:
+                        bg_clip = None
+                clip = sd / f"c{i}.mp4"
+                _render_graphic_scene(s["graphic"], d, clip, bg_clip=bg_clip, ff=ff)
+                clips.append(clip)
+                if bg_clip is None:
+                    licenses.append({
+                        "scene": i + 1,
+                        "media_type": "graphic",
+                        "provider": "in-house",
+                        "id": f"graphic:{s['graphic'].get('type', 'motion')}",
+                        "title": s.get("label") or f"graphic scene {i + 1}",
+                        "author": "in-house",
+                        "page": "",
+                        "license": "in-house motion graphic (no stock clip)",
+                    })
+                print(f"  📊 scene {i+1}/{len(segs)} graphic '{s['graphic'].get('type')}' ({d:.1f}s)")
+                continue
+
+            # B2: AI video clips (--ai-video hero|all): uses owner-picked cached clip or spend-gated generate()
+            want_ai_vid = (
+                not a.dry_run
+                and (
+                    (a.ai_video == "hero" and s.get("hero"))
+                    or (a.ai_video == "all" and (s.get("hero") or s.get("ai")))
+                )
+            )
+            if want_ai_vid:
+                clip = sd / f"c{i}.mp4"
+                ai_rec = _try_ai_video_scene(
+                    spec, a.spec, s, i + 1, d, clip, desk_picks, a.ai_video,
+                    confirm_spend=a.confirm_spend, max_usd=a.max_usd, ff=ff,
+                )
+                if ai_rec is not None:
+                    clips.append(clip)
+                    ai_clips.append(ai_rec)
+                    continue
+                # Fall through cleanly to the existing AI-still / --ai-placeholder path
+
+            if s.get("image"):
+                src_img = Path(str(s["image"])).expanduser()
+                if not src_img.is_file():
+                    sys.exit(f"❌ scene {i+1}: pinned image not found: {src_img}")
+                shutil.copy2(src_img, img)
+                clip = sd / f"c{i}.mp4"
+                vr.create_scene_clip(img, d, clip)
+                clips.append(clip)
+                cred = s.get("credit") if isinstance(s.get("credit"), dict) else {}
+                licenses.append({
+                    "scene": i + 1,
+                    "media_type": "image",
+                    "provider": cred.get("provider", "local-image"),
+                    "id": cred.get("id", src_img.name),
+                    "title": cred.get("title", s.get("label") or src_img.stem),
+                    "author": cred.get("author", "unknown"),
+                    "page": cred.get("page", ""),
+                    "license": cred.get("license", "pinned local image"),
+                })
+                print(f"  🖼️ scene {i+1}/{len(segs)} pinned image '{src_img.name}' ({cred.get('author', 'local')}, {d:.1f}s)")
+                continue
+
+            if a.backend == "stock" and not a.dry_run and not s.get("ai") and not s.get("hero"):  # "ai"/"hero": true skips stock
                 try:
                     import stock_footage as sf
-                    q = s.get("query") or s.get("label") or " ".join(s["prompt"].split()[:4])
+                    q = s.get("query") or s.get("label") or " ".join((s.get("prompt") or "").split()[:4])
                     pin = s.get("clip", "")
                     hit = sf.nasa_by_id(pin.split(":", 1)[1]) if pin.startswith("nasa:") else \
                         sf.search(q, min_dur=min(d, 4.0), exclude=used_stock, providers=prov_list)
@@ -418,8 +652,18 @@ def main():
                 cp = cache_path(prompt, "runpod")
                 if cp.exists() and cp.stat().st_size > 10000:
                     print(f"📦 [Cache Hit] scene {i+1}")
+                elif NO_SPEND and a.ai_placeholder:
+                    placeholder(img, i, "AI IMAGE NEEDED: " + (s.get("label") or " ".join(s["prompt"].split()[:3])))
+                    placeholders.append(i + 1)
+                    print(f"  ▫️ scene {i+1}: no cached AI image; placeholder card (render is NOT publishable)")
+                    clip = sd / f"c{i}.mp4"
+                    vr.create_scene_clip(img, d, clip)
+                    clips.append(clip)
+                    continue
                 else:
                     if pod is None:
+                        if NO_SPEND:
+                            raise NoSpend(f"scene {i+1} image not cached; --no-spend refuses to start a GPU pod")
                         from runpod_images import FluxPodSession
                         pod = FluxPodSession().__enter__()
                     pod.image(prompt, cp, seed=42 + i)
@@ -454,27 +698,91 @@ def main():
     except Exception as e:
         print(f"(contact sheet skipped: {e})")
 
-    lst = sd / "clips.txt"
-    lst.write_text("".join(f"file '{c.as_posix()}'\n" for c in clips))
+    pace_reframes = []
+    if a.pace != "off":  # off = no call at all: clips go to join_clips exactly as before
+        t_pace = time.time()
+        stock_scenes = {l["scene"] - 1 for l in licenses if isinstance(l.get("scene"), int) and l.get("media_type") not in ("image", "graphic") and l.get("provider") != "in-house"}
+        for i, c in enumerate(clips):
+            pc, ts = fin.pace_clip(c, sd / f"p{i}.mp4", ff, a.pace, seed=i, ffp=ffp,
+                                   tail=xf if i < len(clips) - 1 else 0.0, still=i not in stock_scenes)
+            clips[i] = pc
+            pace_reframes += [round(sum(durs[:i]) + t, 3) for t in ts]
+        print(f"🎬 pace '{a.pace}': {len(pace_reframes)} reframes ({time.time() - t_pace:.0f}s)")
+
     bg = sd / "bg.mp4"
-    subprocess.run([ff, "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(bg)],
-                   check=True, capture_output=True)
+    fin.join_clips(clips, bg, ff, ffp, transitions=a.transitions)
     out = sd / (f"{spec['slug']}_LOCAL_ONLY.mp4" if (local_only or a.allow_unchecked) else f"{spec['slug']}.mp4")
     tier = LANGS[lang]["tier"]
-    enc = ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-t", f"{total:.2f}", str(out)]
-    if tier == "ass":
-        ass = sd / "captions.ass"
-        make_ass(vr.chunk_kinetic_words(words, 3), total, ass, LANGS[lang]["font"])
-        cmd = [ff, "-y", "-i", str(bg), "-i", str(audio), "-f", "lavfi", "-i", f"sine=frequency=55:duration={total:.2f}",
-               "-filter_complex", f"[0:v]subtitles={ass}[v];[2:a]volume=0.035[d];[1:a][d]amix=inputs=2:duration=first[a]",
-               "-map", "[v]", "-map", "[a]", *enc]
+    music_name = a.music if a.music is not None else spec.get("music")
+    if music_name == "auto" and a.audio == "mastered":
+        music = fin.pick_music(allow_unverified=a.allow_unverified_music)
+    elif music_name and music_name != "none" and a.audio == "mastered":
+        music = fin.music_entry(music_name, allow_unverified=True if a.music != "auto" else a.allow_unverified_music)
     else:
-        caps = vr.render_caption_overlays(vr.chunk_kinetic_words(words, 1 if tier == 'cjk' else 3, '' if tier == 'cjk' else ' '), total, sd, font_path=LANGS[lang]['font'])
-        cmd = [ff, "-y", "-i", str(bg), "-f", "concat", "-safe", "0", "-i", str(caps), "-i", str(audio),
-               "-f", "lavfi", "-i", f"sine=frequency=55:duration={total:.2f}",
-               "-filter_complex", "[0:v][1:v]overlay=0:0[v];[3:a]volume=0.035[d];[2:a][d]amix=inputs=2:duration=first[a]",
-               "-map", "[v]", "-map", "[a]", *enc]
-    subprocess.run(cmd, check=True, capture_output=True)
+        music = None
+    enc = [*fin.final_video_args(), "-c:a", "aac", "-b:a", "192k",
+           *(["-ar", "48000"] if a.audio == "mastered" else []), "-t", f"{total:.2f}", str(out)]
+    ins = ["-i", str(bg)]
+    a.captions = a.captions or ("highlight" if lang == "en" else "classic")
+    if tier == "ass" or (tier == "latin" and a.captions == "highlight"):
+        ass = sd / "captions.ass"
+        if tier == "ass":
+            make_ass(vr.chunk_kinetic_words(words, 3, seg_edges=edges, source_text=text), total, ass, LANGS[lang]["font"])
+            vchain = f"[0:v]subtitles={ass}[v]"
+        else:
+            fin.highlight_ass(words, total, ass, top_until=durs[0] if (segs and segs[0].get("hero")) else 0.0)
+            vchain = fin.caption_chain(ass, total)
+        n = 1
+    else:
+        caps = vr.render_caption_overlays(vr.chunk_kinetic_words(words, 1 if tier == 'cjk' else 3, '' if tier == 'cjk' else ' ', seg_edges=edges, source_text=text), total, sd, font_path=LANGS[lang]['font'])
+        ins += ["-f", "concat", "-safe", "0", "-i", str(caps)]
+        vchain = "[0:v][1:v]overlay=0:0[v]"
+        n = 2
+    mix, meas = None, None
+    sfx_events = []
+    if a.audio == "classic" and a.sfx == "on":
+        print("⚠️ --sfx needs --audio mastered; classic audio renders without SFX")
+        a.sfx = "off"
+    if a.audio == "classic":
+        ins += ["-i", str(audio), "-f", "lavfi", "-i", f"sine=frequency=55:duration={total:.2f}"]
+        achain, alab = fin.audio_graph(f"{n}:a", total, mode="classic", hum=f"{n + 1}:a")
+        cmd = [ff, "-y", *ins, "-filter_complex", f"{vchain};{achain}", "-map", "[v]", "-map", f"[{alab}]", *enc]
+    else:
+        a_ins = ["-i", str(audio)] + (["-stream_loop", "-1", "-i", music["path"]] if music else [])
+        sfx_tagged = None
+        if a.sfx == "on":
+            fin.build_sfx_library(ff)  # renders the set once; reused afterwards
+            starts = [sum(durs[:i]) for i in range(len(durs))]
+            sfx_events = fin.sfx_plan(starts, total, density="fast" if a.pace == "fast" else "calm",
+                                      reveal=a.sfx_reveal or None, words=words, cut_offset=xf / 2)
+            if sfx_events:
+                s_args, sfx_tagged = fin.sfx_input_args(sfx_events, 2 if music else 1)
+                a_ins += s_args
+            print(f"🔉 sfx: {len(sfx_events)} events ({', '.join(sorted({e['name'] for e in sfx_events}))})")
+        g, lab = fin.audio_graph("0:a", total, mode="mastered", music="1:a" if music else None, sfx=sfx_tagged)
+        mix, meas = fin.master_audio(ff, a_ins, g, lab, total, sd)
+        print(f"🔊 mastered: measured {meas['input_i']} LUFS -> target -14 LUFS (music: {music['file'] if music else 'none'})")
+        ins += ["-i", str(mix)]
+        cmd = [ff, "-y", *ins, "-filter_complex", vchain, "-map", "[v]", "-map", f"{n}:a", *enc]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"❌ final encode failed:\n{r.stderr[-2500:]}")
+    if mix is not None:
+        mix.unlink(missing_ok=True)  # intermediate (~4 MB); the MP4 holds the mastered audio
+    _cleanup_intermediates(sd)
+    if music:
+        licenses.append({"scene": "music", "provider": "music-library", "id": music["file"],
+                         "title": music.get("title"), "author": music.get("artist"), "page": music["source"], "license": music["license"]})
+        (sd / "licenses.json").write_text(json.dumps(licenses, indent=2))
+    fin.write_render_meta(sd, dry_run=a.dry_run, no_spend=NO_SPEND, backend=a.backend, voice=VOICE_USED or voice, lang=lang,
+                          transitions=a.transitions, captions=a.captions if tier == "latin" else tier, audio=a.audio,
+                          music=(music or {}).get("file"), duration=round(total, 3), spec=spec.get("slug"),
+                          loudness_in=(meas or {}).get("input_i"),
+                          scene_starts=[round(sum(durs[:i]), 3) for i in range(len(durs))],
+                          placeholders=placeholders,  # non-empty = preview only, never publishable
+                          pace=a.pace, pace_reframes=pace_reframes, sfx=a.sfx,  # reframe / sfx times in seconds
+                          sfx_events=[{k: e[k] for k in ("name", "t", "gain_db")} for e in sfx_events],
+                          ai_clips=ai_clips)
     print(f"\n🎉 Output Video Generated: {out}")
     if a.open:
         subprocess.run(["open", str(out)])

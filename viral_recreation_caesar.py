@@ -120,7 +120,7 @@ def create_scene_clip(img_path: Path, dur: float, out_mp4: Path):
         "-loop", "1", "-i", str(img_path),
         "-vf", (
             f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-            f"zoompan=z='min(zoom+0.0016,1.22)':d={int(dur*FPS)}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920,"
+            f"zoompan=z='min(zoom+0.0016,1.22)':d={int(round(dur*FPS))}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920,"
             f"vignette=angle=PI/6,format=yuv420p"
         ),
         "-t", f"{dur:.2f}",
@@ -131,13 +131,61 @@ def create_scene_clip(img_path: Path, dur: float, out_mp4: Path):
     return out_mp4
 
 
-def chunk_kinetic_words(words: list, max_words: int = 3, joiner: str = " "):
-    chunks, cur = [], []
-    for w in words:
-        cur.append(w)
-        if len(cur) >= max_words or re.search(r"[.,!?;:]$", w["text"]):
+def _align_punctuation(words: list, source_text: str):
+    """Map TTS word tokens (which often drop punctuation in Edge TTS) back to source_text
+    tokens so we know which words end a sentence or clause."""
+    if not source_text or not words:
+        return [None] * len(words)
+    src_tokens = source_text.split()
+    norm = lambda s: re.sub(r"[^a-z0-9]", "", (s or "").lower())
+    out = [None] * len(words)
+    j = 0
+    for i, w in enumerate(words):
+        wn = norm(w.get("text", ""))
+        if not wn:
+            continue
+        # Look ahead up to 4 source tokens for a match (handles hyphen/number splits)
+        for k in range(j, min(j + 5, len(src_tokens))):
+            sn = norm(src_tokens[k])
+            if sn == wn or (len(wn) >= 3 and sn.startswith(wn)):
+                m = re.search(r"[.,!?;:]+$", src_tokens[k])
+                if m:
+                    out[i] = m.group(0)[-1]
+                j = k + 1
+                break
+    return out
+
+
+def _word_segment_index(w: dict, seg_edges: list):
+    """Return 0-based segment index for word `w` given segment boundary timestamps `seg_edges`."""
+    if not seg_edges or len(seg_edges) < 3:
+        return 0
+    t = (float(w.get("start", 0.0)) + float(w.get("end", w.get("start", 0.0)))) / 2.0
+    # seg_edges = [0.0, e1, e2, ..., total]; boundaries are e1..e_{n-1}
+    for idx in range(len(seg_edges) - 2):
+        if t < seg_edges[idx + 1] - 0.02:
+            return idx
+    return len(seg_edges) - 2
+
+
+def chunk_kinetic_words(words: list, max_words: int = 3, joiner: str = " ",
+                        seg_edges: list = None, source_text: str = None):
+    """Group words into caption cards (up to `max_words`) without ever crossing a sentence
+    or segment boundary."""
+    punct = _align_punctuation(words, source_text) if source_text else [None] * len(words)
+    chunks, cur, cur_seg = [], [], None
+    for i, w in enumerate(words):
+        seg_idx = _word_segment_index(w, seg_edges) if seg_edges else 0
+        if cur and seg_edges and seg_idx != cur_seg:
             chunks.append(cur)
             cur = []
+        cur_seg = seg_idx
+        cur.append(w)
+        ends_clause = bool(re.search(r"[.,!?;:]$", w.get("text", ""))) or (punct[i] is not None)
+        if len(cur) >= max_words or ends_clause:
+            chunks.append(cur)
+            cur = []
+            cur_seg = None
     if cur:
         chunks.append(cur)
     return [{

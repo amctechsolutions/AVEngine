@@ -1,0 +1,56 @@
+{
+  "_comment": "Channel look for motion_graphics.py. Colours match finishing.py captions (active word #FACC15 = ASS &H15CCFA&, slate #1E293B progress-bar track). Safe zones are APPROXIMATE (YouTube Shorts UI varies by device/app version). All pixel values are on the 1080x1920 frame.",
+  "canvas": {"width": 1080, "height": 1920, "fps": 30},
+  "palette": {
+    "background": "#070B16",
+    "background_2": "#0F1E3D",
+    "background_3": "#1B1240",
+    "background_glow": "#233A80",
+    "panel": "#0B1222",
+    "panel_alpha": 0.78,
+    "panel_border": "#FFFFFF",
+    "panel_border_alpha": 0.10,
+    "primary": "#FACC15",
+    "accent": "#38BDF8",
+    "accent_2": "#F472B6",
+    "text": "#FFFFFF",
+    "muted": "#94A3B8",
+    "slate": "#1E293B"
+  },
+  "fonts": {
+    "_comment": "macOS system fonts verified on this Mac (index = face inside a .ttc). Captions use Arial Black.",
+    "display": {"file": "/System/Library/Fonts/Avenir Next.ttc", "index": 8, "name": "Avenir Next Heavy"},
+    "number": {"file": "/System/Library/Fonts/Avenir Next Condensed.ttc", "index": 8, "name": "Avenir Next Condensed Heavy"},
+    "bold": {"file": "/System/Library/Fonts/Avenir Next.ttc", "index": 0, "name": "Avenir Next Bold"},
+    "label": {"file": "/System/Library/Fonts/Avenir Next.ttc", "index": 2, "name": "Avenir Next Demi Bold"},
+    "body": {"file": "/System/Library/Fonts/Avenir Next.ttc", "index": 5, "name": "Avenir Next Medium"},
+    "caption": {"file": "/System/Library/Fonts/Supplemental/Arial Black.ttf", "index": 0, "name": "Arial Black"},
+    "fallback": {"file": "/System/Library/Fonts/Supplemental/Arial Bold.ttf", "index": 0, "name": "Arial Bold"}
+  },
+  "safe_zone": {
+    "_comment": "APPROXIMATE. Text and panels stay inside [left, right] x [top, bottom]. right = 1080 - 12% (Shorts action buttons), bottom = 1920 - 22% (title/channel/description UI). caption_band = where finishing.py burns the word-by-word captions (MarginV 565 -> text bottom ~y1355); graphics keep out of it too.",
+    "left": 130,
+    "right": 950,
+    "top": 180,
+    "bottom": 1498,
+    "caption_band": [1130, 1400],
+    "content_bottom": 1110
+  },
+  "background": {
+    "dim": 0.45,
+    "dim_pointer": 0.18,
+    "blur_sigma": 18,
+    "grain": 3
+  },
+  "timing": {
+    "_comment": "seconds; scaled down automatically for short clips. join_clips crossfades 0.30 s at each end, so nothing important starts before intro_delay or lands in the last 0.30 s.",
+    "intro_delay": 0.25,
+    "enter": 0.45,
+    "count": 1.4,
+    "pop": 0.35,
+    "stagger": 0.18,
+    "line_draw": 0.45,
+    "pin_drop": 0.55,
+    "tail_guard": 0.30
+  }
+}

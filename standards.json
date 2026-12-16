@@ -1,0 +1,98 @@
+{
+ "version": "2026-12-06",
+ "review_every_days": 90,
+ "next_review": "2027-03-06",
+ "about": "Single source of truth for qa_check.py thresholds. Bump 'version' and 'next_review' whenever a rule changes. qa_check falls back to built-in defaults (identical to this version) if this file is missing or invalid.",
+ "rules": {
+  "format": {
+   "id": "format", "label": "Vertical 1080x1920, 30 fps",
+   "width": 1080, "height": 1920, "fps": 30, "fps_tolerance": 0.5,
+   "severity": "fail",
+   "source": "https://support.google.com/youtube/answer/1722171",
+   "note": "9:16 vertical at the project's fixed 30 fps; YouTube accepts other frame rates but the pipeline renders 30."
+  },
+  "length": {
+   "id": "length", "label": "Length within Shorts limit",
+   "max_s": 180.0, "sweet_spot_s": 60.0,
+   "severity": "fail",
+   "source": "house rule",
+   "note": "fail above max_s, warn between sweet_spot_s and max_s. Shorts limit of 3 minutes is YouTube's (Oct 2024 change); approximate — verify at next review."
+  },
+  "loudness": {
+   "id": "loudness", "label": "Integrated loudness and true peak",
+   "target_lufs": -14.0, "tolerance_lu": 1.0, "true_peak_max_dbfs": -1.0,
+   "severity": "fail",
+   "source": "house rule",
+   "note": "-14 LUFS is the de-facto streaming normalisation level YouTube plays back at; YouTube publishes no official LUFS spec. Approximate — verify at next review."
+  },
+  "audio_rate": {
+   "id": "audio_rate", "label": "Audio sample rate",
+   "hz": 48000,
+   "severity": "warn",
+   "source": "https://support.google.com/youtube/answer/1722171",
+   "note": "YouTube recommends 48 kHz or 96 kHz for audio."
+  },
+  "hook": {
+   "id": "hook", "label": "Hook: first cut early",
+   "first_cut_max_s": 3.0,
+   "hero_first_cut_max_s": 5.0,
+   "severity": "warn",
+   "source": "house rule",
+   "note": "retention heuristic, not a platform requirement. When scene 1 is hero: true (a moving AI shot), allow up to hero_first_cut_max_s (5.0 s) since the opening shot itself is the hook; keep 3.0 s otherwise."
+  },
+  "ai_declared": {
+   "id": "ai_declared", "label": "AI scenes listed for disclosure",
+   "severity": "warn",
+   "source": "https://support.google.com/youtube/answer/14328491",
+   "note": "Realistic altered/synthetic content must be disclosed at upload (containsSyntheticMedia). Since May 2026 YouTube may also auto-apply AI labels; on Shorts the label is an on-video overlay (https://blog.youtube/news-and-events/improving-ai-labels-viewers-creators/). Informational check: it always passes and lists the scenes."
+  },
+  "bitrate": {
+   "id": "bitrate", "label": "Video bitrate for 1080p30 SDR upload",
+   "recommended_kbps": 8000, "floor_kbps": 2500,
+   "severity": "fail",
+   "source": "https://support.google.com/youtube/answer/1722171",
+   "note": "warn below recommended_kbps (YouTube's ~8 Mbps for 1080p at 24-30 fps SDR), fail below floor_kbps. floor_kbps is a house rule. Uses the video stream bitrate; falls back to the container bitrate."
+  },
+  "safe_zone": {
+   "id": "safe_zone", "label": "Captions clear of the Shorts UI",
+   "bottom_band_frac": 0.25, "right_band_frac": 0.12, "warn_margin_frac": 0.02, "char_width_em": 0.52,
+   "severity": "fail",
+   "source": "house rule",
+   "note": "Bottom band (title/channel/description) and right band (like/comment/share buttons) are approximate — verify at next review. YouTube publishes no exact pixel safe zone. char_width_em = estimated average glyph width per font-size unit; 0.52 is the median measured (Pillow, libass units) on real Arial Black caption lines incl. the 8% highlighted word (range 0.50-0.60), so estimates are about ±15%. Only leading \\fs/\\fscx tags count; a mid-line \\fscx on one word is ignored. Bottom edge is exact geometry (MarginV/alignment/\\pos): fail inside the band, warn within warn_margin_frac of it. Right edge of a \\pos-anchored line can also fail; the right edge of a margin-laid-out line depends on the width estimate, so it can only warn. Non-spacing combining marks (Unicode Mn) are not counted as characters."
+  },
+  "caption_file": {
+   "id": "caption_file", "label": "Separate caption track (captions.srt) for upload",
+   "filename": "captions.srt",
+   "severity": "warn",
+   "source": "house rule",
+   "note": "Burned-in captions are not indexed or translatable; upload captions.srt as a caption track. Create it with captions_export.py."
+  },
+  "originality": {
+   "id": "originality", "label": "Script is not a near-duplicate of another spec",
+   "ngram": 3, "warn_at": 0.35, "fail_at": 0.6,
+   "severity": "fail",
+   "source": "house rule",
+   "note": "Word n-gram Jaccard on joined segment text against every other spec/draft (same slug and its _<lang> variants excluded). Guards against mass-produced/repetitive content under YouTube's monetisation policies. Thresholds are a house choice."
+  },
+  "claim_sources": {
+   "id": "claim_sources", "label": "Each fact scene names its source",
+   "exempt_first": true, "exempt_last": true,
+   "severity": "warn",
+   "source": "house rule",
+   "note": "Segment field 'source' = index into spec.sources or an http(s) URL. Hook (first) and closing question (last) are exempt. Never fails while the format is new."
+  },
+  "source_resolution": {
+   "id": "source_resolution", "label": "Stock clips are not upscaled",
+   "min_short_side_px": 1080,
+   "severity": "warn",
+   "source": "house rule",
+   "note": "INACTIVE: source clip width/height is not recorded in render.json or licenses.json yet, so the check is skipped (no entry in qa.json)."
+  },
+  "standards": {
+   "id": "standards", "label": "Standards file loaded and current",
+   "severity": "warn",
+   "source": "house rule",
+   "note": "Emitted only when standards.json is missing/invalid or next_review has passed."
+  }
+ }
+}
