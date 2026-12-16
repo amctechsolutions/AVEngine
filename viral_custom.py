@@ -140,6 +140,21 @@ def synthesize_elevenlabs(text: str, audio_path: Path, voice_name_or_id: str = "
     return words
 
 
+def write_word_timestamps(sd: Path, words: list) -> Path:
+    """Persist word-level timestamps in captions_polish format so captions_export.py works on classic-caption renders."""
+    rows = []
+    for w in words or []:
+        if isinstance(w, dict):
+            txt = w["text"]
+            st, en = w["start"], w["end"]
+        else:
+            txt, st, en = w[0], w[1], w[2]
+        rows.append({"word": str(txt), "start": round(float(st), 3), "end": round(float(en), 3)})
+    out = Path(sd) / "word_timestamps.json"
+    out.write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
+    return out
+
+
 async def synthesize_edge_tts(text: str, audio_path: Path, voice: str = "en-US-ChristopherNeural"):
     """Synthesizes voiceover with accurate word-level boundary timestamps using edge-tts."""
     import edge_tts
@@ -743,12 +758,9 @@ def main():
     ins = ["-i", str(bg)]
     # Persist word-level timestamps so captions_export.py can export .srt on classic-caption renders too
     try:
-        (sd / "word_timestamps.json").write_text(
-            json.dumps([{"word": w[0], "start": round(float(w[1]), 3), "end": round(float(w[2]), 3)} for w in words], indent=1, ensure_ascii=False),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
+        write_word_timestamps(sd, words)
+    except Exception as exc:
+        print(f"⚠️ could not write word_timestamps.json: {exc}")
     a.captions = a.captions or ("highlight" if lang == "en" else "classic")
     if tier == "ass" or (tier == "latin" and a.captions == "highlight"):
         ass = sd / "captions.ass"

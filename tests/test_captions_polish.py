@@ -106,6 +106,69 @@ class TestCaptionsExportFallback(unittest.TestCase):
                 self.assertIn(tok, srt)
             self.assertIn("-->", srt)
 
+    def test_edge_tts_word_format_writes_timestamps_and_exports_srt(self):
+        import captions_export as ce
+        import viral_custom as vc
+        # Exact dict shape returned by synthesize_edge_tts: {"text", "start", "end"}
+        edge_words = [
+            {"text": "GPS", "start": 0.05, "end": 0.42},
+            {"text": "gains", "start": 0.43, "end": 0.81},
+            {"text": "38", "start": 0.82, "end": 1.15},
+            {"text": "µs.", "start": 1.16, "end": 1.62},
+            {"text": "Ground", "start": 1.85, "end": 2.20},
+            {"text": "clocks", "start": 2.21, "end": 2.60},
+            {"text": "run", "start": 2.61, "end": 2.88},
+            {"text": "slower.", "start": 2.89, "end": 3.40},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            ts_path = vc.write_word_timestamps(folder, edge_words)
+            self.assertTrue(ts_path.is_file())
+            code, msg = ce.export(folder)
+            self.assertEqual(code, 0, msg)
+            srt = (folder / "captions.srt").read_text(encoding="utf-8")
+            self.assertIn("00:00:00,050 -->", srt)
+            self.assertIn("38 µs.", srt)
+            self.assertIn("Ground clocks run slower.", srt)
+
+    def test_qa_check_run_captions_classic_png_vs_srt_vs_empty(self):
+        import qa_check as qc
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sample_mp4 = base / "clip.mp4"
+            ffmpeg("-f", "lavfi", "-i", "color=c=black:s=360x640:r=30:d=1",
+                   "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                   "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                   str(sample_mp4))
+
+            def _captions_check(folder: Path) -> dict:
+                shutil.copy2(sample_mp4, folder / "test_LOCAL_ONLY.mp4")
+                rep = qc.run(folder)
+                self.assertIsNotNone(rep)
+                return next(c for c in rep["checks"] if c["id"] == "captions")
+
+            # 1. Classic PNG overlays present -> pass with PNG count in detail
+            d_png = base / "with_pngs"
+            (d_png / "captions").mkdir(parents=True)
+            (d_png / "captions" / "c001.png").write_bytes(b"png")
+            (d_png / "captions" / "c002.png").write_bytes(b"png")
+            c1 = _captions_check(d_png)
+            self.assertEqual(c1["status"], "pass")
+            self.assertIn("2 PNGs", c1["detail"])
+
+            # 2. Only captions.srt (no captions.ass, no PNGs) -> not a pass
+            d_srt = base / "only_srt"
+            d_srt.mkdir(parents=True)
+            (d_srt / "captions.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHi\n", encoding="utf-8")
+            c2 = _captions_check(d_srt)
+            self.assertNotEqual(c2["status"], "pass")
+
+            # 3. Empty captions/ folder -> not a pass
+            d_empty = base / "empty_caps_dir"
+            (d_empty / "captions").mkdir(parents=True)
+            c3 = _captions_check(d_empty)
+            self.assertNotEqual(c3["status"], "pass")
+
 
 class TestSfx(unittest.TestCase):
     def test_make_sfx(self):

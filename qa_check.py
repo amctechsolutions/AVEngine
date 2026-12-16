@@ -463,7 +463,10 @@ def run(folder):
         if len(starts) > 1:
             hook_lbl = f"Hook: first scene ≤ {hook_max:g} s" + (" (hero shot)" if is_hero_open else "")
             add("hook", hook_lbl, starts[1] <= hook_max, f"first cut at {starts[1]:.2f}s", warn=sev_warn("hook"))
-    add("captions", "Captions file present", (folder / "captions.ass").exists() or bool(list(folder.glob("cap*"))), "captions.ass" if (folder / "captions.ass").exists() else "missing")
+    has_ass = (folder / "captions.ass").exists()
+    cap_pngs = sorted((folder / "captions").glob("*.png"))
+    cap_detail = "captions.ass" if has_ass else (f"classic overlays ({len(cap_pngs)} PNGs)" if cap_pngs else "missing")
+    add("captions", "Captions file present", has_ass or bool(cap_pngs), cap_detail)
     add("contact_sheet", "Contact sheet present", (folder / "contact_sheet.png").exists(), "contact_sheet.png")
     if spec:
         segs = spec.get("segments", [])
